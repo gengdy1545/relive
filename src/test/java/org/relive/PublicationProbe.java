@@ -17,45 +17,46 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Finite synthetic protocol diagnostic, not a Trace workload or saturation benchmark. */
+/** Finite versioned-KV diagnostic with a caller-side oracle, not a Trace or saturation benchmark. */
 public final class PublicationProbe {
     private final IndexClient[] clients;
     private final MessageDigest identity = MessageDigest.getInstance("SHA-256");
-    private final TreeMap<String, Protocol.Entry> expected = new TreeMap<>();
-    private String parent = "";
+    private final TreeMap<String, TreeMap<Long, String>> expected = new TreeMap<>();
     private long logicalBytes;
 
     private PublicationProbe(String a, String b) throws Exception {
         clients = new IndexClient[]{new IndexClient(URI.create(a)), new IndexClient(URI.create(b))};
     }
-
-    private static String key(int i) { return String.format("%08x", i); }
-    private static String value(int i) { return key(i).repeat(16); }
-
-    private void commit(int writer, String id, List<Protocol.Mutation> changes) throws Exception {
-        var commit = new Protocol.Commit(parent, id, changes);
-        identity.update(Protocol.JSON.toJson(commit).getBytes(StandardCharsets.UTF_8));
-        identity.update((byte)'\n');
-        for (var change : changes) logicalBytes += Protocol.JSON.toJson(change).getBytes(StandardCharsets.UTF_8).length;
-        var ack = clients[writer].commit(commit);
-        if (!id.equals(ack.id())) throw new AssertionError("Wrong commit acknowledgment");
-        for (var change : changes) if (change.index().equals("pk")) {
-            if (change.delete()) expected.remove(change.key());
-            else expected.put(change.key(), new Protocol.Entry(change.key(), change.value(), id));
+    private static String key(int namespace, int i) { return String.format("%02x%08x", namespace, i); }
+    private static String value(int i) { return String.format("%08x", i).repeat(16); }
+    private void write(int writer, List<Protocol.Mutation> rows) throws Exception {
+        var request = new Protocol.Write(rows);
+        identity.update(Protocol.JSON.toJson(request).getBytes(StandardCharsets.UTF_8)); identity.update((byte)'\n');
+        for (var row : rows) logicalBytes += Protocol.JSON.toJson(row).getBytes(StandardCharsets.UTF_8).length;
+        if (clients[writer].write(request).rows() != rows.size()) throw new AssertionError("Wrong write acknowledgment");
+        for (var row : rows) expected.computeIfAbsent(row.key(), k -> new TreeMap<>()).put(row.ts(), row.value());
+    }
+    private Protocol.Read query(int first, int last, long ts) {
+        var scans = new ArrayList<Protocol.Scan>();
+        for (int namespace = 1; namespace <= 2; namespace++)
+            scans.add(new Protocol.Scan(key(namespace, first), true, key(namespace, last), true, false, 0));
+        return new Protocol.Read(ts, scans);
+    }
+    private List<List<Protocol.Entry>> answers(Protocol.Read request) {
+        var results = new ArrayList<List<Protocol.Entry>>();
+        for (var scan : request.scans()) {
+            var rows = new ArrayList<Protocol.Entry>();
+            for (var entry : expected.subMap(scan.lower(), true, scan.upper(), true).entrySet()) {
+                var version = entry.getValue().floorEntry(request.ts());
+                if (version != null && version.getValue() != null)
+                    rows.add(new Protocol.Entry(entry.getKey(), version.getKey(), version.getValue()));
+            }
+            results.add(rows);
         }
-        parent = id;
+        return results;
     }
-
-    private Protocol.Read query(int key, String at) {
-        String lower = key(key), upper = key(Math.min(511, key + 3));
-        return new Protocol.Read(at, List.of(
-                new Protocol.Scan("pk", lower, true, upper, true, false, 4),
-                new Protocol.Scan("secondary", lower, true, upper, true, false, 4)));
-    }
-
-    static void check(Protocol.Results actual, String at, List<Protocol.Entry> rows) {
-        if (!actual.at().equals(at) || !actual.scans().equals(List.of(rows, rows)))
-            throw new AssertionError("Incorrect query result at " + at);
+    static void check(Protocol.Results actual, long ts, List<List<Protocol.Entry>> expected) {
+        if (actual.ts() != ts || !actual.scans().equals(expected)) throw new AssertionError("Incorrect query result at " + ts);
     }
 
     private static Object control(String url, String path, boolean post) throws Exception {
@@ -84,61 +85,57 @@ public final class PublicationProbe {
         var report = new LinkedHashMap<String, Object>();
         long started = System.nanoTime();
         for (int batch = 0; batch < 16; batch++) {
-            var changes = new ArrayList<Protocol.Mutation>();
-            for (int i = batch * 32; i < batch * 32 + 32; i++)
-                for (String index : List.of("pk", "secondary"))
-                    changes.add(new Protocol.Mutation(index, key(i), value(i), false));
-            probe.commit(batch & 1, "seed-" + batch, changes);
+            var rows = new ArrayList<Protocol.Mutation>();
+            for (int i = batch * 32; i < batch * 32 + 32; i++) for (int namespace = 1; namespace <= 2; namespace++)
+                rows.add(new Protocol.Mutation(key(namespace, i), 0, value(i)));
+            probe.write(batch & 1, rows);
         }
         report.put("load_seconds", (System.nanoTime() - started) / 1e9);
         report.put("load_logical_bytes", probe.logicalBytes);
-        var initial = new TreeMap<>(probe.expected);
         if (maintenance) {
-            control(args[0], "/flush", true);
-            control(args[0], "/compact", true);
+            control(args[0], "/flush", true); control(args[0], "/compact", true);
             report.put("loaded_stats", control(args[0], "/stats", false));
         }
+        // Hand-checkable counterexample: arrival 40,10,30(delete),20 must still be read in timestamp order.
+        for (long ts : new long[]{40, 10, 30, 20})
+            probe.write(0, List.of(new Protocol.Mutation("ff01", ts, ts == 30 ? null : ts == 40 ? "cc" : ts == 20 ? "bb" : "aa")));
+        for (long ts : new long[]{0, 15, 25, 35, 45}) {
+            var read = new Protocol.Read(ts, List.of(new Protocol.Scan("ff01", true, "ff01", true, false, 1)));
+            List<Protocol.Entry> expected = ts == 0 || ts == 35 ? List.of()
+                    : List.of(new Protocol.Entry("ff01", ts == 15 ? 10 : ts == 25 ? 20 : 40, ts == 15 ? "aa" : ts == 25 ? "bb" : "cc"));
+            check(probe.clients[1].read(read), ts, List.of(expected));
+        }
         long beforeBytes = probe.logicalBytes;
-        long[] commits = new long[512], reads = new long[512];
+        long[] writes = new long[512], reads = new long[512];
         started = System.nanoTime();
         for (int i = 0; i < 512; i++) {
             int selected = (i * 37) % 512;
-            boolean delete = i % 37 == 0;
-            var changes = new ArrayList<Protocol.Mutation>();
-            for (String index : List.of("pk", "secondary"))
-                changes.add(new Protocol.Mutation(index, key(selected), delete ? null : value(i + 512), delete));
-            long begin = System.nanoTime();
-            probe.commit(i & 1, "change-" + i, changes);
-            commits[i] = System.nanoTime() - begin;
-            var query = probe.query(selected, null);
-            begin = System.nanoTime();
-            var result = probe.clients[1 - (i & 1)].read(query);
-            reads[i] = System.nanoTime() - begin;
-            check(result, probe.parent, new ArrayList<>(probe.expected.subMap(key(selected), true, key(Math.min(511, selected + 3)), true).values()));
+            long ts = 512 - i;
+            var rows = new ArrayList<Protocol.Mutation>();
+            for (int namespace = 1; namespace <= 2; namespace++)
+                rows.add(new Protocol.Mutation(key(namespace, selected), ts, i % 37 == 0 ? null : value(i + 512)));
+            long begin = System.nanoTime(); probe.write(i & 1, rows); writes[i] = System.nanoTime() - begin;
+            var query = probe.query(selected, Math.min(511, selected + 3), ts);
+            begin = System.nanoTime(); var result = probe.clients[1 - (i & 1)].read(query); reads[i] = System.nanoTime() - begin;
+            check(result, ts, probe.answers(query));
         }
         double seconds = (System.nanoTime() - started) / 1e9;
-        report.put("work_seconds", seconds);
-        report.put("commits_per_second", 512 / seconds);
-        report.put("commit", latency(commits));
-        report.put("read", latency(reads));
+        report.put("work_seconds", seconds); report.put("write_batches_per_second", 512 / seconds);
+        report.put("write", latency(writes)); report.put("read", latency(reads));
         report.put("work_logical_bytes", probe.logicalBytes - beforeBytes);
         if (maintenance) {
             report.put("before_drain_stats", control(args[0], "/stats", false));
-            long drain = System.nanoTime();
-            control(args[0], "/flush", true);
-            control(args[0], "/compact", true);
+            long drain = System.nanoTime(); control(args[0], "/flush", true); control(args[0], "/compact", true);
             report.put("drain_seconds", (System.nanoTime() - drain) / 1e9);
             report.put("drained_stats", control(args[0], "/stats", false));
         }
-        for (int i = 0; i < 512; i += 4) {
-            var query = probe.query(i, "seed-15");
-            check(probe.clients[i % 2].read(query), "seed-15", new ArrayList<>(initial.subMap(key(i), true, key(i + 3), true).values()));
-            check(probe.clients[1].read(probe.query(i, null)), probe.parent,
-                    new ArrayList<>(probe.expected.subMap(key(i), true, key(i + 3), true).values()));
+        for (long ts : new long[]{0, 128, 256, 512, Long.MAX_VALUE}) for (int i = 0; i < 512; i += 32) {
+            var query = probe.query(i, i + 31, ts);
+            check(probe.clients[(i / 32) % 2].read(query), ts, probe.answers(query));
         }
         report.put("input_sha256", HexFormat.of().formatHex(probe.identity.digest()));
-        report.put("correctness", "all immediate reads and complete initial/final state passed");
-        report.put("workload", "512 keys, two indexes, 512 commits; serial closed-loop clients alternating publishers");
+        report.put("correctness", "hand-checked history, 512 immediate reads, complete keysets at five read timestamps passed");
+        report.put("workload", "512 keys in each of two encoded namespaces; 512 out-of-order versioned writes; two publishers");
         Files.writeString(output, Protocol.JSON.toJson(report) + "\n");
     }
 }

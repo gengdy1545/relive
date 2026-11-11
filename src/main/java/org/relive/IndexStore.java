@@ -1,8 +1,8 @@
 package org.relive;
 
-import org.relive.Protocol.Commit;
+import org.relive.Protocol.Write;
 import org.relive.Protocol.Entry;
-import org.relive.Protocol.Head;
+import org.relive.Protocol.Ack;
 import org.relive.Protocol.Read;
 import org.relive.Protocol.Results;
 
@@ -21,9 +21,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HexFormat;
-import java.util.LinkedHashMap;
-import java.util.HashMap;
+import java.util.Objects;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.UUID;
 import java.util.List;
@@ -33,7 +32,6 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,10 +43,10 @@ import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 
-/** Local shared-disk publication prototype; every process can append complete commits. */
+/** Local shared-disk ordered KV prototype; every process can append versioned writes. */
 public final class IndexStore implements AutoCloseable {
-    private static final byte[] MAGIC = "RELIVE\r\n".getBytes(StandardCharsets.US_ASCII);
-    private static final int SEAL = 0x434f4d54, LAYOUT_SEAL = 0x4c41594f;
+    private static final byte[] MAGIC = "RELVKV\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final int SEAL = 0x57524954, LAYOUT_SEAL = 0x4c41594f;
     private static final long LOCK_TIMEOUT_NANOS = 5_000_000_000L;
     private static final Map<Path, ReentrantLock> LOCAL_LOCKS = new ConcurrentHashMap<>();
     private final ReentrantLock localLock;
@@ -58,13 +56,12 @@ public final class IndexStore implements AutoCloseable {
     // Level-1 files; the only files compaction rewrites, so this directory may be mounted on cheaper storage.
     private final Path levelOne;
     private final long memoryLimit;
-    // Memtable rows by index, so a scan reads only its own key range. A flush replaces the map
-    // instead of clearing it, so a reader keeps the snapshot its view named.
-    private ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>> memory = new ConcurrentSkipListMap<>();
+    // Frozen maps are immutable; reads copy only visible in-memory candidates under the publication lock.
+    private NavigableMap<SortedRun.Row, SortedRun.Row> memory = new TreeMap<>();
     // Open immutable files with their block directories and Bloom filters, keyed by file name.
     // shortcut: one descriptor per live file, unbounded; add an LRU before inventories near the fd limit.
     private final Map<String, SortedRun> open = new ConcurrentHashMap<>();
-    // Guarded by the publication lock; readers use the published view instead.
+    // Guarded by the publication lock.
     private long memoryCharge, logicalBytes;
     // Full Memtables waiting for the background flusher, oldest first; replaced, never mutated.
     private volatile List<Frozen> frozen = List.of();
@@ -72,15 +69,10 @@ public final class IndexStore implements AutoCloseable {
     private volatile long stallNanos;
     private Layout layout = Layout.empty();
     private long position = MAGIC.length;
-    private long revision;
-    private String head = "";
-    // Journal end including this handle's written but not yet applied frames; set after the view.
-    private volatile long written = MAGIC.length;
-    private volatile View view = new View(0, "", Layout.empty(), memory, List.of());
     private volatile boolean closed, failed;
     private final ConcurrentLinkedQueue<Pending> queue = new ConcurrentLinkedQueue<>();
-    private final ExecutorService committer = daemon("relive-committer"), flusher = daemon("relive-flusher");
-    /** Commits wait for the flusher once this many full Memtables are queued. */
+    private final ExecutorService writer = daemon("relive-writer"), flusher = daemon("relive-flusher");
+    /** Writes wait for the flusher once this many full Memtables are queued. */
     private static final int MAX_FROZEN = 2;
     /** Level-0 file counts that allow, and that force, a merge into level 1. */
     private static final int MIN_LEVEL_ZERO = 4, MAX_LEVEL_ZERO = 8;
@@ -97,32 +89,22 @@ public final class IndexStore implements AutoCloseable {
         });
     }
 
-    /** What a reader may use without the lock: rows above {@code revision} are not acknowledged yet. */
-    private record View(long revision, String head, Layout layout,
-                        ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>> memory,
-                        List<Frozen> frozen) {}
-    /** A full Memtable covering journal bytes [start, end), with the checkpoint fields at its end. */
-    private record Frozen(ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>> rows,
-                          long start, long end, long revision, String head, long logicalBytes, long charge) {}
-    /** A queued commit, serialized by its submitter so the committer only validates and writes. */
-    private record Pending(Commit commit, byte[] payload, long logical, CompletableFuture<Head> result) {
-        Pending(Commit commit) {
-            this(commit, Protocol.JSON.toJson(commit).getBytes(StandardCharsets.UTF_8), logicalBytes(commit), new CompletableFuture<>());
+    /** A full Memtable covering journal bytes [start, end), with counters at its end. */
+    private record Frozen(NavigableMap<SortedRun.Row, SortedRun.Row> rows,
+                          long start, long end, long logicalBytes, long charge) {}
+    private record Pending(Write write, byte[] payload, CompletableFuture<Ack> result) {
+        Pending(Write write) {
+            this(write, Protocol.JSON.toJson(write).getBytes(StandardCharsets.UTF_8), new CompletableFuture<>());
         }
     }
 
-    /** UTF-8 bytes of each normalized mutation's JSON, as counted by {@code logicalMutationBytes}. */
-    private static long logicalBytes(Commit commit) {
+    private static long logicalBytes(Write write) {
         long bytes = 0;
-        for (var change : commit.changes()) bytes += Protocol.JSON.toJson(change).getBytes(StandardCharsets.UTF_8).length;
+        for (var row : write.rows()) bytes += Protocol.JSON.toJson(row).getBytes(StandardCharsets.UTF_8).length;
         return bytes;
     }
     /** One group's frames are written with one call; larger queues become several groups. */
     private static final int GROUP_BYTES = 64 << 20;
-    /** A lock-free reader saw a file that a newer layout already replaced; it retries under the lock. */
-    private static final class Stale extends IOException { Stale() { super("Stale view"); } }
-
-
     public static final class Conflict extends IllegalArgumentException {
         public Conflict(String message) { super(message); }
     }
@@ -161,7 +143,7 @@ public final class IndexStore implements AutoCloseable {
                 throw new IOException("Invalid Relive journal header");
             refresh(true);
         } catch (IOException | RuntimeException error) {
-            committer.shutdownNow();
+            writer.shutdownNow();
             flusher.shutdownNow();
             compactor.shutdownNow();
             localLock.lock();
@@ -175,45 +157,28 @@ public final class IndexStore implements AutoCloseable {
         }
     }
 
-    public Head head() throws IOException {
-        try (Guard ignored = lock()) {
-            refresh();
-            return new Head(head);
-        } catch (IOException error) {
-            failed = true;
-            throw error;
-        }
-    }
+    public Ack write(Write write) throws IOException { return result(writeAsync(write)); }
 
-    public Head commit(Commit commit) throws IOException {
-        return result(commitAsync(commit));
-    }
-
-    /**
-     * Queues a commit behind those already queued by this handle. Its parent may be the previous
-     * queued commit before that one is durable; if that one is rejected, this one is rejected too.
-     * The result completes after the commit is durable and visible to new reads.
-     */
-    public CompletableFuture<Head> commitAsync(Commit commit) {
-        if (commit == null) throw new IllegalArgumentException("Missing commit");
-        if (commit.publication() != null)
-            throw new IllegalArgumentException("Use staged publication for transaction receipts");
-        var pending = new Pending(commit);
+    /** Acknowledges only after the shared journal is forced and every row is queryable. */
+    public CompletableFuture<Ack> writeAsync(Write write) {
+        if (write == null) throw new IllegalArgumentException("Missing write");
+        var pending = new Pending(write);
         queue.add(pending);
         try {
-            committer.execute(this::drain);
+            writer.execute(this::drain);
         } catch (RejectedExecutionException stopped) {
+            queue.remove(pending);
             pending.result().completeExceptionally(new IOException("Store is closed or failed; reopen after diagnosis"));
         }
         return pending.result();
     }
 
-    private static Head result(CompletableFuture<Head> pending) throws IOException {
+    private static Ack result(CompletableFuture<Ack> pending) throws IOException {
         try {
             return pending.get();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IOException("Interrupted waiting for a commit; its outcome is unknown", interrupted);
+            throw new IOException("Interrupted waiting for a write; its outcome is unknown", interrupted);
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof IOException io) throw io;
             if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
@@ -221,7 +186,7 @@ public final class IndexStore implements AutoCloseable {
         }
     }
 
-    /** Commits everything queued so far as one group: one journal write and one fsync. */
+    /** Writes everything queued so far as one group: one journal write and one fsync. */
     private void drain() {
         if (queue.isEmpty()) return;
         long started = System.nanoTime();
@@ -235,7 +200,7 @@ public final class IndexStore implements AutoCloseable {
         stallNanos += System.nanoTime() - started;
         var batch = new ArrayList<Pending>();
         long bytes = 0;
-        // This thread is the only consumer, so the peeked commit is the one polled.
+        // This thread is the only consumer, so the peeked write is the one polled.
         for (Pending next; (next = queue.peek()) != null && (batch.isEmpty() || bytes + next.payload().length <= GROUP_BYTES); ) {
             batch.add(queue.poll());
             bytes += next.payload().length;
@@ -248,229 +213,172 @@ public final class IndexStore implements AutoCloseable {
             if (!(error instanceof RuntimeException)) failed = true;
             for (var pending : batch) pending.result().completeExceptionally(error);
         }
-        if (!queue.isEmpty()) committer.execute(this::drain);
+        if (!queue.isEmpty()) writer.execute(this::drain);
     }
 
     private void append(List<Pending> batch) throws IOException {
-        String parent = head;
         var accepted = new ArrayList<Pending>();
-        var digests = new ArrayList<byte[]>();
-        var repeated = new ArrayList<Pending>();
-        var identities = new HashMap<String, byte[]>();
+        var writes = new ArrayList<Write>();
+        var grouped = new TreeMap<SortedRun.Row, SortedRun.Row>();
         var frames = new java.io.ByteArrayOutputStream();
         for (var pending : batch) {
-            var commit = pending.commit();
-            byte[] payload = pending.payload();
-            if (payload.length > Protocol.MAX_BYTES) {
-                pending.result().completeExceptionally(new IllegalArgumentException("Commit exceeds 8 MiB"));
+            if (pending.payload().length > Protocol.MAX_BYTES) {
+                pending.result().completeExceptionally(new IllegalArgumentException("Write exceeds 8 MiB"));
                 continue;
             }
-            byte[] digest = digest(payload), earlier = identities.get(commit.id());
-            if (earlier == null) {
-                var previous = findCommit(view, commit.id());
-                if (previous != null) earlier = HexFormat.of().parseHex(previous.value());
+            var added = new TreeMap<SortedRun.Row, SortedRun.Row>();
+            try {
+                for (var mutation : pending.write().rows()) {
+                    var row = new SortedRun.Row(mutation.key(), mutation.ts(), mutation.value());
+                    var previous = added.get(row);
+                    if (previous == null) previous = grouped.get(row);
+                    if (previous == null) previous = exact(row);
+                    if (previous != null) {
+                        if (!Objects.equals(previous.value(), row.value()))
+                            throw new Conflict("Key/timestamp already has a different value");
+                    } else added.put(row, row);
+                }
+            } catch (Conflict conflict) {
+                pending.result().completeExceptionally(conflict);
+                continue;
             }
-            if (earlier != null) {
-                if (MessageDigest.isEqual(earlier, digest)) repeated.add(pending);
-                else pending.result().completeExceptionally(new Conflict("Commit identifier already names a different request"));
-            } else if (!parent.equals(commit.parent())) {
-                pending.result().completeExceptionally(new Conflict("Expected parent is not the current head"));
-            } else {
-                frames.writeBytes(frame(payload, digest, SEAL));
-                accepted.add(pending);
-                digests.add(digest);
-                identities.put(commit.id(), digest);
-                parent = commit.id();
+            if (!added.isEmpty()) {
+                var write = new Write(added.values().stream()
+                        .map(row -> new Protocol.Mutation(row.key(), row.ts(), row.value())).toList());
+                byte[] payload = Protocol.JSON.toJson(write).getBytes(StandardCharsets.UTF_8);
+                frames.writeBytes(frame(payload, digest(payload), SEAL));
+                writes.add(write);
+                grouped.putAll(added);
             }
+            accepted.add(pending);
         }
-        if (!accepted.isEmpty()) {
+        if (!writes.isEmpty()) {
             byte[] bytes = frames.toByteArray();
-            // Set first, so readers do not take this group's partial frames for another publisher's.
-            written = position + bytes.length;
             writeFully(ByteBuffer.wrap(bytes), position);
             journal.force(true);
-            for (int i = 0; i < accepted.size(); i++) apply(accepted.get(i).commit(), digests.get(i), accepted.get(i).logical());
+            for (var write : writes) apply(write);
             position += bytes.length;
-            publishView();
         }
-        // Repeats complete only now, so one that names a commit of this group is already durable.
-        for (var pending : accepted) pending.result().complete(new Head(pending.commit().id()));
-        for (var pending : repeated) pending.result().complete(new Head(pending.commit().id()));
+        for (var pending : accepted) pending.result().complete(new Ack(pending.write().rows().size()));
         if (memoryCharge >= memoryLimit) {
             freeze();
-            publishView();
             flusher.execute(this::flushFrozen);
         }
     }
 
+    /** Immutable versions also make identical resubmission safe without a separate commit identity. */
+    private SortedRun.Row exact(SortedRun.Row key) throws IOException {
+        var found = memory.get(key);
+        if (found != null) return found;
+        for (var full : frozen) {
+            found = full.rows().get(key);
+            if (found != null) return found;
+        }
+        var scan = new Protocol.Scan(key.key(), true, key.key(), true, false, 1);
+        for (var descriptor : layout.runs()) if (descriptor.overlaps(scan)) {
+            var run = open(descriptor);
+            if (!run.mayContain(key.key())) continue;
+            found = run.visible(scan, key.ts()).next();
+            if (found != null && found.ts() == key.ts()) return found;
+        }
+        return null;
+    }
+
     public interface ReadSink {
-        void begin(String at, int scans);
+        void begin(long ts, int scans);
         void entry(int scan, Entry entry);
     }
 
     public Results read(Read request) throws IOException {
         var lists = new ArrayList<List<Entry>>();
-        String[] at = {null};
         long[] bytes = {4096};
         stream(request, new ReadSink() {
-            public void begin(String point, int count) {
-                at[0] = point;
+            public void begin(long ts, int count) {
                 for (int i = 0; i < count; i++) lists.add(new ArrayList<>());
             }
             public void entry(int scan, Entry entry) {
-                bytes[0] += entry.key().length() + entry.identity().length() + entry.value().length()
-                        + 2L * entry.commit().length() + 128;
+                bytes[0] += entry.key().length() + entry.value().length() + 128;
                 if (bytes[0] > Protocol.MAX_BYTES)
                     throw new IllegalArgumentException("Read result exceeds 8 MiB; use streaming reads");
                 lists.get(scan).add(entry);
             }
         });
-        return new Results(at[0], lists.stream().map(List::copyOf).toList());
+        return new Results(request.ts(), lists.stream().map(List::copyOf).toList());
     }
-
-    /** A read point and the pinned files of one read. */
-    private record Selection(View view, String at, long visible, List<SortedRun> runs) {}
 
     public void stream(Read request, ReadSink sink) throws IOException {
         if (request == null) throw new IllegalArgumentException("Missing read");
-        if (closed || failed) throw new IOException("Store is closed or failed; reopen after diagnosis");
-        Selection selection = null;
+        var runs = new ArrayList<SortedRun>();
+        var snapshots = new ArrayList<List<SortedRun.Row>>();
         try {
-            TransactionState transaction = null;
-            // No bytes beyond this handle's own frames means no other publisher has published since the view.
-            // Others append only under the file lock, which this handle holds while its frames exceed the view.
-            if (request.transaction() == null && journal.size() <= written) {
-                try {
-                    selection = select(view, request);
-                } catch (Stale | NoSuchFileException stale) {
-                    selection = null;
-                }
-            }
-            if (selection == null) try (Guard ignored = lock()) {
+            try (Guard ignored = lock()) {
                 refresh();
-                if (request.transaction() != null) {
-                    transaction = transaction(request.transaction(), request.operation());
-                    if (request.own() != null && !request.own().equals(transaction.id()))
-                        throw new Conflict("Local read does not name this transaction's writes");
-                    new TransactionState(transaction.transaction(), request.operation(), transaction.id(),
-                            transaction.changes()).save(transactionPath(request.transaction()));
+                for (var scan : request.scans()) {
+                    var rows = new ArrayList<SortedRun.Row>();
+                    snapshot(memory, scan, request.ts(), rows);
+                    for (var full : frozen) snapshot(full.rows(), scan, request.ts(), rows);
+                    rows.sort(scan.descending() ? Comparator.reverseOrder() : Comparator.naturalOrder());
+                    snapshots.add(rows);
                 }
-                selection = select(view, request);
+                for (var descriptor : layout.runs()) {
+                    boolean needed = request.scans().stream().anyMatch(descriptor::overlaps);
+                    if (needed && request.scans().stream().allMatch(IndexStore::point)) {
+                        needed = false;
+                        for (var scan : request.scans()) if (descriptor.overlaps(scan) && open(descriptor).mayContain(scan.lower())) {
+                            needed = true;
+                            break;
+                        }
+                    }
+                    if (needed) runs.add(pin(descriptor));
+                }
             }
-            final String at = selection.at();
-            final long visible = selection.visible();
-            final List<SortedRun> runs = selection.runs();
-            final var memories = new ArrayList<ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>>>();
-            memories.add(selection.view().memory());
-            for (var full : selection.view().frozen()) memories.add(full.rows());
-            var overlay = new TreeMap<SortedRun.Row, SortedRun.Row>();
-            if (request.own() != null) for (var change : transaction.changes()) {
-                var row = new SortedRun.Row(change.index(), change.key(), Long.MAX_VALUE,
-                        change.value(), request.own(), change.identity());
-                overlay.put(row, row);
+            sink.begin(request.ts(), request.scans().size());
+            for (int i = 0; i < request.scans().size(); i++) {
+                final int number = i;
+                scan(request.scans().get(i), request.ts(), snapshots.get(i), runs, entry -> sink.entry(number, entry));
             }
-            boolean combine = !request.combine().equals("none");
-            sink.begin(at, combine ? 1 : request.scans().size());
-            // shortcut: groups retain identities/results in memory; add spilling before unbounded group workloads.
-            var combined = new LinkedHashMap<String, Entry>();
-            for (int number = 0; number < request.scans().size(); number++) {
-                final int n = number;
-                var members = new HashSet<String>();
-                scan(request.scans().get(n), visible, memories, runs, overlay, entry -> {
-                    if (!combine) sink.entry(n, entry);
-                    else if (n == 0 || request.combine().equals("union")) combined.putIfAbsent(entry.identity(), entry);
-                    else members.add(entry.identity());
-                });
-                if (combine && n > 0 && request.combine().equals("intersection"))
-                    combined.keySet().retainAll(members);
-            }
-            if (combine) for (Entry entry : combined.values()) sink.entry(0, entry);
         } catch (IOException error) {
             failed = true;
             throw error;
-        } finally {
-            if (selection != null) SortedRun.closeAll(selection.runs());
+        } finally { SortedRun.closeAll(runs); }
+    }
+
+    /** Capture at most one visible candidate per key from this Memtable, skipping the rest of its history. */
+    private static void snapshot(NavigableMap<SortedRun.Row, SortedRun.Row> map, Protocol.Scan scan,
+                                 long ts, List<SortedRun.Row> rows) {
+        SortedRun.Row current = scan.lower() == null ? (map.isEmpty() ? null : map.firstKey())
+                : scan.lowerInclusive() ? map.ceilingKey(new SortedRun.Row(scan.lower(), Long.MAX_VALUE, null))
+                : map.higherKey(new SortedRun.Row(scan.lower(), 0, null));
+        while (current != null) {
+            String key = current.key();
+            if (scan.upper() != null && (key.compareTo(scan.upper()) > 0 || key.equals(scan.upper()) && !scan.upperInclusive())) break;
+            var candidate = map.ceilingKey(new SortedRun.Row(key, ts, null));
+            if (candidate != null && candidate.key().equals(key)) rows.add(candidate);
+            current = map.higherKey(new SortedRun.Row(key, 0, null));
         }
     }
 
-    private Selection select(View view, Read request) throws IOException {
-        String at = request.at() == null ? view.head() : request.at();
-        long visible;
-        if (at.equals(view.head())) visible = view.revision();
-        else if (at.isEmpty()) visible = 0;
-        else {
-            var selected = findCommit(view, at);
-            if (selected == null) throw new Conflict("Unknown read commit");
-            visible = selected.revision();
-        }
-        var runs = new ArrayList<SortedRun>();
-        try {
-            for (var descriptor : view.layout().runs()) {
-                boolean needed = false;
-                for (var scan : request.scans())
-                    if (descriptor.overlaps(scan) && (!point(scan) || open(descriptor).mayContain(scan.index(), scan.lower()))) {
-                        needed = true;
-                        break;
-                    }
-                // Pinning only files a scan may read keeps point lookups off the reference counts of the rest.
-                if (needed) runs.add(pin(descriptor));
-            }
-        } catch (IOException | RuntimeException error) {
-            try { SortedRun.closeAll(runs); } catch (IOException close) { error.addSuppressed(close); }
-            throw error;
-        }
-        return new Selection(view, at, visible, runs);
-    }
-
-    private void scan(Protocol.Scan scan, long visible,
-                      List<ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>>> memories,
-                      List<SortedRun> runs,
-                      TreeMap<SortedRun.Row, SortedRun.Row> overlay,
+    private void scan(Protocol.Scan scan, long ts, List<SortedRun.Row> memoryRows, List<SortedRun> runs,
                       java.util.function.Consumer<Entry> sink) throws IOException {
         var sources = new ArrayList<SortedRun.Rows>();
-        var maps = new ArrayList<NavigableMap<SortedRun.Row, SortedRun.Row>>();
-        for (var memory : memories) maps.add(memory.getOrDefault(scan.index(), new ConcurrentSkipListMap<>()));
-        maps.add(overlay);
-        for (var map : maps) {
-            NavigableMap<SortedRun.Row, SortedRun.Row> range = map;
-            var from = scan.lower() == null ? null : bound(scan.index(), scan.lower(), !scan.lowerInclusive());
-            var to = scan.upper() == null ? null : bound(scan.index(), scan.upper(), scan.upperInclusive());
-            if (from != null && to != null && from.compareTo(to) > 0) range = new TreeMap<>();
-            else if (from != null && to != null) range = range.subMap(from, scan.lowerInclusive(), to, scan.upperInclusive());
-            else if (from != null) range = range.tailMap(from, scan.lowerInclusive());
-            else if (to != null) range = range.headMap(to, scan.upperInclusive());
-            var values = scan.descending() ? range.descendingMap().values() : range.values();
-            var iterator = values.stream().filter(row -> row.index().equals(scan.index())).iterator();
-            sources.add(() -> iterator.hasNext() ? iterator.next() : null);
-        }
-        boolean point = point(scan);
-        long hash = point ? SortedRun.hash(scan.index(), scan.lower()) : 0;
-        for (var run : runs) if (!point || run.mayContain(hash))
-            sources.add(run.rows(scan.index(), scan.lower(), scan.lowerInclusive(),
-                    scan.upper(), scan.upperInclusive(), scan.descending()));
+        var iterator = memoryRows.iterator();
+        sources.add(() -> iterator.hasNext() ? iterator.next() : null);
+        for (var run : runs) if (!point(scan) || run.mayContain(scan.lower())) sources.add(run.visible(scan, ts));
         var merged = SortedRun.merge(sources, scan.descending());
         SortedRun.Row pending = merged.next();
         long found = 0;
         while (pending != null && (scan.limit() == 0 || found < scan.limit())) {
             String key = pending.key();
-            SortedRun.Row best = null;
+            SortedRun.Row best = pending;
             do {
-                if ((pending.revision() <= visible || pending.revision() == Long.MAX_VALUE)
-                        && (best == null || pending.revision() > best.revision())) best = pending;
+                if (pending.ts() > best.ts()) best = pending;
                 pending = merged.next();
             } while (pending != null && pending.key().equals(key));
-            if (best != null && best.value() != null) {
-                sink.accept(new Entry(best.key(), best.value(), best.commit(), best.identity()));
+            if (best.value() != null) {
+                sink.accept(new Entry(best.key(), best.ts(), best.value()));
                 found++;
             }
         }
-    }
-
-    /** A probe row ordered before every version of {@code key}, or after every version when {@code after}. */
-    private static SortedRun.Row bound(String index, String key, boolean after) {
-        long revision = after ? Long.MAX_VALUE : 1;
-        return index.isEmpty() ? new SortedRun.Row(index, key, revision, "0".repeat(64), "bound")
-                : new SortedRun.Row(index, key, revision, null, "bound");
     }
 
     private static boolean point(Protocol.Scan scan) {
@@ -492,7 +400,7 @@ public final class IndexStore implements AutoCloseable {
     /** The shared open file, retained for one reader; release it with {@code close}. */
     private SortedRun pin(Layout.Run descriptor) throws IOException {
         var run = open(descriptor);
-        if (!run.retain()) throw new Stale(); // a newer layout dropped this file after the view was taken
+        if (!run.retain()) throw new IOException("Sorted file closed during selection");
         return run;
     }
 
@@ -512,91 +420,6 @@ public final class IndexStore implements AutoCloseable {
         }
     }
 
-    private SortedRun.Row findCommit(View view, String id) throws IOException {
-        var row = metadata(view, "c" + Layout.hash(id));
-        if (row != null && !row.commit().equals(id)) throw new IOException("Commit identity mismatch");
-        return row;
-    }
-
-    private SortedRun.Row metadata(View view, String id) throws IOException {
-        var memories = new ArrayList<ConcurrentSkipListMap<String, ConcurrentSkipListMap<SortedRun.Row, SortedRun.Row>>>();
-        memories.add(view.memory());
-        for (var full : view.frozen()) memories.add(full.rows());
-        for (var memory : memories) {
-            var identities = memory.get("");
-            var found = identities == null ? null : identities.ceilingKey(bound("", id, false));
-            if (found != null && found.key().equals(id)) return found;
-        }
-        long hash = SortedRun.hash("", id);
-        for (var descriptor : view.layout().runs()) {
-            if (!descriptor.overlaps("", id, true, id, true) || !open(descriptor).mayContain(hash)) continue;
-            try (var run = pin(descriptor)) {
-                var row = run.rows("", id, true, id, true, false).next();
-                if (row != null) return row;
-            }
-        }
-        return null;
-    }
-
-    private Path transactionPath(String transaction) {
-        return directory.resolve("transactions").resolve("t" + Layout.hash(transaction) + ".json");
-    }
-
-    private TransactionState transaction(String transaction, long operation) throws IOException {
-        if (metadata(view, "t" + Layout.hash(transaction)) != null) throw new Conflict("Transaction already published");
-        Path path = transactionPath(transaction);
-        if (!Files.exists(path.getParent())) {
-            Files.createDirectory(path.getParent());
-            Layout.force(directory);
-        }
-        if (!Files.exists(path)) try (var paths = Files.list(path.getParent())) {
-            if (paths.limit(1024).count() >= 1024) throw new Conflict("Too many active transactions; drain or diagnose");
-        }
-        var state = TransactionState.load(path, transaction);
-        if (operation != state.operation() + 1) throw new Conflict("Transaction operation is not next");
-        return state;
-    }
-
-    public Protocol.Progress stage(Protocol.Stage request) throws IOException {
-        if (request == null) throw new IllegalArgumentException("Missing stage request");
-        try (Guard ignored = lock()) {
-            refresh();
-            var previous = transaction(request.transaction(), request.operation());
-            if (previous.id() != null && !previous.id().equals(request.id()))
-                throw new Conflict("Transaction changes its commit identity");
-            var changes = new ArrayList<>(previous.changes());
-            changes.addAll(request.changes());
-            new TransactionState(request.transaction(), request.operation(), request.id(), changes)
-                    .save(transactionPath(request.transaction()));
-            return new Protocol.Progress(request.operation());
-        } catch (IOException error) { failed = true; throw error; }
-    }
-
-    public Head publish(Protocol.Publication request) throws IOException {
-        if (request == null) throw new IllegalArgumentException("Missing publication");
-        try (Guard ignored = lock()) {
-            refresh();
-            var receipt = metadata(view, "t" + Layout.hash(request.transaction()));
-            Path path = transactionPath(request.transaction());
-            if (receipt != null) {
-                if (!receipt.value().equals(Layout.hash(Protocol.JSON.toJson(request))))
-                    throw new Conflict("Transaction already has a different publication");
-            } else {
-                var state = TransactionState.load(path, request.transaction());
-                if (state.operation() != request.operations() || state.changes().size() != request.writes()
-                        || state.id() != null && !state.id().equals(request.id()))
-                    throw new Conflict("Publication does not cover the staged transaction");
-                // A direct commit with this id must not be mistaken for this transaction's receipt.
-                if (findCommit(view, request.id()) != null) throw new Conflict("Commit identifier already exists");
-                var pending = new Pending(new Commit(request.parent(), request.id(), state.changes(), request));
-                append(List.of(pending));
-                result(pending.result());
-            }
-            if (Files.deleteIfExists(path)) Layout.force(path.getParent());
-            return new Head(request.id());
-        } catch (IOException error) { failed = true; throw error; }
-    }
-
     public Protocol.BindingInfo bind(Protocol.Binding request) throws IOException {
         if (request == null) throw new IllegalArgumentException("Missing binding");
         try (Guard ignored = lock()) {
@@ -613,17 +436,24 @@ public final class IndexStore implements AutoCloseable {
                 } catch (RuntimeException error) { throw new IOException("Invalid stored binding", error); }
                 if (!request.binding().equals(stored.binding())) throw new Conflict("Index belongs to another input");
             } else {
-                if (!head.isEmpty()) throw new Conflict("Cannot bind an existing unbound index");
-                stored = new Protocol.BindingInfo(request.binding(), UUID.randomUUID().toString(), "", directory.toString());
-                TransactionState.replace(path, Protocol.JSON.toJson(stored).getBytes(StandardCharsets.UTF_8));
+                if (position != MAGIC.length) throw new Conflict("Cannot bind an existing unbound index");
+                stored = new Protocol.BindingInfo(request.binding(), UUID.randomUUID().toString(), directory.toString());
+                Path temporary = directory.resolve(UUID.randomUUID() + ".binding");
+                try (var channel = FileChannel.open(temporary, java.nio.file.StandardOpenOption.CREATE_NEW, WRITE)) {
+                    ByteBuffer bytes = ByteBuffer.wrap(Protocol.JSON.toJson(stored).getBytes(StandardCharsets.UTF_8));
+                    while (bytes.hasRemaining()) channel.write(bytes);
+                    channel.force(true);
+                }
+                Files.move(temporary, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                Layout.force(directory);
             }
-            return new Protocol.BindingInfo(stored.binding(), stored.identity(), head, directory.toString());
+            return new Protocol.BindingInfo(stored.binding(), stored.identity(), directory.toString());
         } catch (IOException error) { failed = true; throw error; }
     }
 
-    public record Stats(String head, long logicalMutationBytes, long walBytes, long flushBytes,
+    public record Stats(long logicalMutationBytes, long walBytes, long flushBytes,
                         long compactionReadBytes, long compactionWriteBytes, long memoryCharge,
-                        long memoryLimit, int runCount, int activeTransactions, long stagedBytes,
+                        long memoryLimit, int runCount,
                         int frozenMemtables, long writeStallMillis) {}
 
     public Stats stats() throws IOException {
@@ -634,26 +464,16 @@ public final class IndexStore implements AutoCloseable {
     }
 
     private Stats statistics() throws IOException {
-        int active = 0;
-        long staged = 0;
-        if (Files.isDirectory(directory.resolve("transactions")))
-            try (var paths = Files.list(directory.resolve("transactions"))) {
-                for (Path path : paths.toList()) {
-                    staged += Files.size(path);
-                    if (path.getFileName().toString().endsWith(".json")) active++;
-                }
-            }
         long charge = memoryCharge + frozen.stream().mapToLong(Frozen::charge).sum();
-        return new Stats(head, logicalBytes, journal.size() - MAGIC.length, layout.flushBytes(),
+        return new Stats(logicalBytes, journal.size() - MAGIC.length, layout.flushBytes(),
                 layout.compactionReadBytes(), layout.compactionWriteBytes(), charge, memoryLimit,
-                layout.runs().size(), active, staged, frozen.size(), stallNanos / 1_000_000);
+                layout.runs().size(), frozen.size(), stallNanos / 1_000_000);
     }
 
     public Stats flush() throws IOException {
         try (Guard ignored = lock()) {
             refresh(true);
             flushMemory();
-            publishView();
             return statistics();
         } catch (IOException error) { failed = true; throw error; }
     }
@@ -675,15 +495,15 @@ public final class IndexStore implements AutoCloseable {
         var queued = frozen;
         long start = queued.isEmpty() ? layout.position() : queued.get(queued.size() - 1).end();
         var all = new ArrayList<>(queued);
-        all.add(new Frozen(memory, start, position, revision, head, logicalBytes, memoryCharge));
+        all.add(new Frozen(memory, start, position, logicalBytes, memoryCharge));
         frozen = List.copyOf(all);
-        memory = new ConcurrentSkipListMap<>();
+        memory = new TreeMap<>();
         memoryCharge = 0;
     }
 
     private Layout.Run write(Frozen full, String name) throws IOException {
-        var rows = full.rows().values().stream().flatMap(map -> map.values().stream()).iterator();
-        long count = full.rows().values().stream().mapToLong(Map::size).sum();
+        var rows = full.rows().values().iterator();
+        long count = full.rows().size();
         var descriptor = SortedRun.write(directory.resolve(name), () -> rows.hasNext() ? rows.next() : null, count, 0);
         Layout.force(directory);
         return descriptor;
@@ -700,7 +520,7 @@ public final class IndexStore implements AutoCloseable {
         long written = Files.size(directory.resolve(name));
         var runs = new ArrayList<>(layout.runs());
         runs.add(descriptor);
-        var replacement = new Layout(layout.generation() + 1, full.end(), full.revision(), full.head(), full.logicalBytes(),
+        var replacement = new Layout(layout.generation() + 1, full.end(), full.logicalBytes(),
                 layout.flushBytes() + written, layout.compactionReadBytes(), layout.compactionWriteBytes(), runs);
         frozen = List.copyOf(frozen.subList(1, frozen.size()));
         publish(replacement);
@@ -717,7 +537,6 @@ public final class IndexStore implements AutoCloseable {
                 try (Guard ignored = lock()) {
                     refresh(true);
                     install(oldest, name, descriptor);
-                    publishView();
                 }
                 synchronized (frozenChanged) { frozenChanged.notifyAll(); }
             }
@@ -820,16 +639,14 @@ public final class IndexStore implements AutoCloseable {
                 runs.addAll(outputs);
             }
             Layout.force(levelOne);
-            var replacement = new Layout(layout.generation() + 1, layout.position(), layout.revision(),
-                    layout.head(), layout.logicalBytes(), layout.flushBytes(), layout.compactionReadBytes() + read,
+            var replacement = new Layout(layout.generation() + 1, layout.position(), layout.logicalBytes(), layout.flushBytes(), layout.compactionReadBytes() + read,
                     layout.compactionWriteBytes() + output, runs);
             publish(replacement);
-            publishView();
             obsolete = accepted ? selected : outputs;
             stats = statistics();
         }
         // The published layout no longer names these files, so unlinking them needs no lock; readers
-        // that pinned one keep its open descriptor, and a reader that finds one gone retries.
+        // that pinned one keep its open descriptor until their scan ends.
         for (var old : obsolete) Files.delete(file(old));
         Layout.force(directory);
         Layout.force(levelOne);
@@ -849,12 +666,10 @@ public final class IndexStore implements AutoCloseable {
         if (current.generation() < layout.generation() || current.position() < layout.position())
             throw new IOException("Layout moved backwards");
         if (current.position() != layout.position()) {
-            memory = new ConcurrentSkipListMap<>();
+            memory = new TreeMap<>();
             memoryCharge = 0;
             frozen = List.of(); // another handle's flush covers or will replay these bytes
             position = current.position();
-            revision = current.revision();
-            head = current.head();
             logicalBytes = current.logicalBytes();
         }
         setLayout(current);
@@ -883,27 +698,13 @@ public final class IndexStore implements AutoCloseable {
                 position += frameSize;
                 continue;
             }
-            Commit commit;
-            try {
-                commit = Protocol.JSON.fromJson(new String(payload, StandardCharsets.UTF_8), Commit.class);
-                // The replay state stays private until it is complete, so readers never see it regress.
-                if (commit == null || !head.equals(commit.parent())
-                        || findCommit(new View(revision, head, layout, memory, frozen), commit.id()) != null)
-                    throw new IllegalArgumentException("Invalid commit chain");
-            } catch (RuntimeException invalid) {
-                throw new IOException("Invalid journal commit", invalid);
-            }
-            apply(commit, checksum, logicalBytes(commit));
+            Write write;
+            try { write = Protocol.decode(new String(payload, StandardCharsets.UTF_8), Write.class); }
+            catch (RuntimeException invalid) { throw new IOException("Invalid journal write", invalid); }
+            apply(write);
             position += frameSize;
             if (memoryCharge >= memoryLimit) flushMemory();
         }
-        publishView();
-    }
-
-    /** Publishes the view before {@code written}, which lock-free readers check first. */
-    private void publishView() {
-        view = new View(revision, head, layout, memory, frozen);
-        written = position;
     }
 
     /** Drops this handle's reference to files the new layout no longer names. */
@@ -917,22 +718,14 @@ public final class IndexStore implements AutoCloseable {
         }
     }
 
-    private void apply(Commit commit, byte[] digest, long logical) {
-        long next = ++revision;
-        for (var change : commit.changes())
-            putMemory(new SortedRun.Row(change.index(), change.key(), next, change.value(), commit.id(), change.identity()));
-        logicalBytes += logical;
-        head = commit.id();
-        putMemory(new SortedRun.Row("", "c" + Layout.hash(head), next, HexFormat.of().formatHex(digest), head));
-        if (commit.publication() != null)
-            putMemory(new SortedRun.Row("", "t" + Layout.hash(commit.publication().transaction()), next,
-                    Layout.hash(Protocol.JSON.toJson(commit.publication())), head));
-    }
-
-    private void putMemory(SortedRun.Row row) {
-        SortedRun.Row previous = memory.computeIfAbsent(row.index(), index -> new ConcurrentSkipListMap<>()).put(row, row);
-        if (previous != null) memoryCharge -= previous.charge();
-        memoryCharge += row.charge();
+    private void apply(Write write) {
+        for (var mutation : write.rows()) {
+            var row = new SortedRun.Row(mutation.key(), mutation.ts(), mutation.value());
+            var previous = memory.put(row, row);
+            if (previous != null) throw new IllegalArgumentException("Duplicate journal version");
+            memoryCharge += row.charge();
+        }
+        logicalBytes += logicalBytes(write);
     }
 
     private Guard lock() throws IOException {
@@ -1006,7 +799,7 @@ public final class IndexStore implements AutoCloseable {
         long at = journal.size();
         writeFully(ByteBuffer.wrap(marker), at);
         journal.force(true);
-        // This handle wrote the marker itself; stepping over it keeps lock-free readers on their fast path.
+        // This handle already installed the replacement; skip its marker on the next refresh.
         if (position == at) position = at + marker.length;
         setLayout(replacement);
     }
@@ -1033,7 +826,7 @@ public final class IndexStore implements AutoCloseable {
     public void close() throws IOException {
         closed = true;
         synchronized (frozenChanged) { frozenChanged.notifyAll(); }
-        for (var executor : List.of(committer, flusher, compactor)) {
+        for (var executor : List.of(writer, flusher, compactor)) {
             executor.shutdown();
             try {
                 if (!executor.awaitTermination(LOCK_TIMEOUT_NANOS, TimeUnit.NANOSECONDS)) executor.shutdownNow();
@@ -1042,7 +835,7 @@ public final class IndexStore implements AutoCloseable {
             }
         }
         for (Pending pending; (pending = queue.poll()) != null; )
-            pending.result().completeExceptionally(new IOException("Store is closed; commit outcome is unknown"));
+            pending.result().completeExceptionally(new IOException("Store is closed; write outcome is unknown"));
         // Closing another descriptor can release this JVM's POSIX locks on the same file.
         localLock.lock();
         try {

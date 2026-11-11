@@ -14,12 +14,8 @@ public final class IndexClient {
 
     public IndexClient(URI address) { this.address = address; }
 
-    public Protocol.Head head() throws IOException, InterruptedException {
-        return call("/head", null, Protocol.Head.class);
-    }
-
-    public Protocol.Head commit(Protocol.Commit commit) throws IOException, InterruptedException {
-        return call("/commit", commit, Protocol.Head.class);
+    public Protocol.Ack write(Protocol.Write write) throws IOException, InterruptedException {
+        return call("/write", write, Protocol.Ack.class);
     }
 
     public Protocol.Results read(Protocol.Read read) throws IOException, InterruptedException {

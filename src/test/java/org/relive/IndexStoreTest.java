@@ -3,12 +3,7 @@ package org.relive;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.relive.Protocol.Commit;
-import org.relive.Protocol.Entry;
-import org.relive.Protocol.Mutation;
-import org.relive.Protocol.Read;
-import org.relive.Protocol.Scan;
-
+import org.relive.Protocol.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.ByteBuffer;
@@ -20,118 +15,88 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-
 import static org.junit.Assert.*;
 
 public class IndexStoreTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
+    static Mutation put(String key, long ts, String value) { return new Mutation(key, ts, value); }
+    static Mutation delete(String key, long ts) { return new Mutation(key, ts, null); }
+    static Write write(Mutation... rows) { return new Write(List.of(rows)); }
+    static Scan all() { return new Scan(null, false, null, false, false, 0); }
+    static Scan point(String key) { return new Scan(key, true, key, true, false, 1); }
+    static Read read(long ts, Scan... scans) { return new Read(ts, List.of(scans)); }
 
-    static Mutation put(String index, String key, String value) { return new Mutation(index, key, value, false); }
-    static Mutation delete(String index, String key) { return new Mutation(index, key, null, true); }
-    static Scan all(String index) { return new Scan(index, null, false, null, false, false, 100); }
-    static Read read(String at, Scan... scans) { return new Read(at, List.of(scans)); }
-
-    @Test public void atomicMultiIndexChangesAndHistoricalReads() throws Exception {
-        var directory = temporary.newFolder().toPath();
-        try (var writer = new IndexStore(directory); var reader = new IndexStore(directory)) {
-            writer.commit(new Commit("", "source/900", List.of(
-                    put("pk", "01", "aa"), put("pk", "02", "bb"), put("secondary", "1001", "01"))));
-            var first = reader.read(read(null, all("pk"), all("secondary")));
-            assertEquals("source/900", first.at());
-            assertEquals(List.of(new Entry("01", "aa", "source/900"), new Entry("02", "bb", "source/900")), first.scans().get(0));
-            writer.commit(new Commit("source/900", "source/17", List.of(
-                    put("pk", "01", "cc"), delete("secondary", "1001"), put("secondary", "2001", "01"))));
-            var second = reader.read(read(null, all("pk"), all("secondary")));
-            assertEquals("source/17", second.at());
-            assertEquals(List.of(new Entry("01", "cc", "source/17"), new Entry("02", "bb", "source/900")), second.scans().get(0));
-            assertEquals(List.of(new Entry("2001", "01", "source/17")), second.scans().get(1));
-            assertEquals(first, reader.read(read("source/900", all("pk"), all("secondary"))));
-            assertTrue(reader.read(read("", all("pk"))).scans().get(0).isEmpty());
-            assertThrows(IndexStore.Conflict.class, () -> reader.read(read("not-received", all("pk"))));
+    @Test public void callerTimestampsSurviveOutOfOrderArrivalAndReopen() throws Exception {
+        var path = temporary.newFolder().toPath();
+        try (var writer = new IndexStore(path); var reader = new IndexStore(path)) {
+            writer.write(write(put("1001", 40, "cc"), put("2001", 0, "ff")));
+            writer.write(write(put("1001", 10, "aa")));
+            writer.write(write(delete("1001", 30)));
+            writer.write(write(put("1001", 20, "bb")));
+            assertTrue(reader.read(read(0, point("1001"))).scans().get(0).isEmpty());
+            assertEquals(List.of(new Entry("2001", 0, "ff")), reader.read(read(0, point("2001"))).scans().get(0));
+            assertEquals(List.of(new Entry("1001", 20, "bb")), reader.read(read(25, point("1001"))).scans().get(0));
+            assertTrue(reader.read(read(35, point("1001"))).scans().get(0).isEmpty());
+            assertEquals(List.of(new Entry("1001", 40, "cc")), reader.read(read(40, point("1001"))).scans().get(0));
+            writer.write(write(put("1001", Long.MAX_VALUE, "dd")));
+            assertEquals("cc", reader.read(read(Long.MAX_VALUE - 1, point("1001"))).scans().get(0).get(0).value());
         }
-        try (var reopened = new IndexStore(directory)) {
-            assertEquals("source/17", reopened.head().id());
-            assertEquals("aa", reopened.read(read("source/900", all("pk"))).scans().get(0).get(0).value());
+        try (var reopened = new IndexStore(path)) {
+            assertEquals(List.of(new Entry("1001", Long.MAX_VALUE, "dd")),
+                    reopened.read(read(Long.MAX_VALUE, point("1001"))).scans().get(0));
+            assertEquals("bb", reopened.read(read(25, point("1001"))).scans().get(0).get(0).value());
         }
     }
 
-    @Test public void deleteDoesNotResurrectAndReinsertionPreservesHistory() throws Exception {
+    @Test public void rangeBoundsDirectionLimitAndEmptyValues() throws Exception {
         try (var store = new IndexStore(temporary.newFolder().toPath())) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"))));
-            store.commit(new Commit("a", "b", List.of(delete("pk", "01"))));
-            assertTrue(store.read(read(null, all("pk"))).scans().get(0).isEmpty());
-            store.commit(new Commit("b", "c", List.of(put("pk", "01", "bb"), put("pk", "01", "cc"))));
-            assertEquals(List.of(new Entry("01", "cc", "c")), store.read(read(null, all("pk"))).scans().get(0));
-            assertTrue(store.read(read("b", all("pk"))).scans().get(0).isEmpty());
-            assertEquals(List.of(new Entry("01", "aa", "a")), store.read(read("a", all("pk"))).scans().get(0));
+            store.write(write(put("00", 0, ""), put("01", 0, "01"), put("0100", 0, "02"), put("ff", 0, "03")));
+            assertEquals("", store.read(read(0, point("00"))).scans().get(0).get(0).value());
+            assertEquals(List.of(new Entry("0100", 0, "02"), new Entry("01", 0, "01")),
+                    store.read(read(0, new Scan("00", false, "ff", false, true, 2))).scans().get(0));
+            for (boolean reverse : List.of(false, true)) for (boolean inclusive : List.of(false, true))
+                assertTrue(store.read(read(0, new Scan("01", false, "01", inclusive, reverse, 10))).scans().get(0).isEmpty());
+            store.write(write(delete("01", 1)));
+            assertEquals(List.of(new Entry("00", 0, ""), new Entry("0100", 0, "02")),
+                    store.read(read(1, new Scan(null, false, null, false, false, 2))).scans().get(0));
         }
     }
 
-    @Test public void rangeBoundsDirectionAndLimitAreByteOrdered() throws Exception {
-        try (var store = new IndexStore(temporary.newFolder().toPath())) {
-            store.commit(new Commit("", "a", List.of(put("pk", "00", ""), put("pk", "01", "01"),
-                    put("pk", "0100", "02"), put("pk", "ff", "03"))));
-            assertEquals(List.of(new Entry("0100", "02", "a"), new Entry("01", "01", "a")),
-                    store.read(read(null, new Scan("pk", "00", false, "ff", false, true, 2))).scans().get(0));
-            for (boolean inclusive : List.of(false, true)) {
-                assertTrue(store.read(read(null, new Scan("pk", "01", false, "01", inclusive, false, 10))).scans().get(0).isEmpty());
-            }
-            assertEquals(List.of(new Entry("01", "01", "a")),
-                    store.read(read(null, new Scan("pk", "01", true, "01", true, false, 10))).scans().get(0));
-            assertThrows(IllegalArgumentException.class, () -> new Scan("pk", "ff", true, "00", true, false, 10));
-        }
-    }
-
-    @Test public void staleParentAndChangedRetryNeverMutateState() throws Exception {
+    @Test public void identicalVersionsAreIdempotentAndConflictsDoNotPartiallyAppend() throws Exception {
         var path = temporary.newFolder().toPath();
         try (var store = new IndexStore(path)) {
-            var original = new Commit("", "a", List.of(put("pk", "01", "aa")));
-            store.commit(original);
+            var original = write(put("01", 10, "aa"));
+            store.write(original);
             long size = Files.size(path.resolve("journal"));
-            assertThrows(IndexStore.Conflict.class, () -> store.commit(new Commit("", "b", List.of(put("pk", "02", "bb")))));
-            assertThrows(IndexStore.Conflict.class, () -> store.commit(new Commit("", "a", List.of(put("pk", "01", "cc")))));
+            store.write(original);
             assertEquals(size, Files.size(path.resolve("journal")));
-            store.commit(new Commit("a", "b", List.of()));
-            size = Files.size(path.resolve("journal"));
-            assertEquals("a", store.commit(original).id());
-            assertEquals("b", store.head().id());
+            assertThrows(IndexStore.Conflict.class, () -> store.write(write(put("02", 20, "bb"), put("01", 10, "cc"))));
+            assertThrows(IndexStore.Conflict.class, () -> store.write(write(put("03", 20, "bb"), delete("03", 20))));
             assertEquals(size, Files.size(path.resolve("journal")));
-            assertEquals(List.of(new Entry("01", "aa", "a")), store.read(read(null, all("pk"))).scans().get(0));
+            assertEquals(List.of(new Entry("01", 10, "aa")), store.read(read(100, all())).scans().get(0));
         }
     }
 
-    @Test public void independentPublishersCompeteWithoutOverwritingEachOther() throws Exception {
+    @Test public void independentPublishersAcceptDifferentKeysWithoutAParentChain() throws Exception {
         var path = temporary.newFolder().toPath();
         var pool = Executors.newFixedThreadPool(2);
         try (var first = new IndexStore(path); var second = new IndexStore(path)) {
             var gate = new CountDownLatch(1);
-            var a = pool.submit(() -> claim(first, gate, "a", "01"));
-            var b = pool.submit(() -> claim(second, gate, "b", "02"));
+            var a = pool.submit(() -> { gate.await(); return first.write(write(put("01", 50, "aa"))); });
+            var b = pool.submit(() -> { gate.await(); return second.write(write(put("02", 5, "bb"))); });
             gate.countDown();
-            int accepted = a.get(10, TimeUnit.SECONDS) + b.get(10, TimeUnit.SECONDS);
-            assertEquals(1, accepted);
-            assertEquals(first.read(read(null, all("pk"))), second.read(read(null, all("pk"))));
-            assertEquals(1, second.read(read(null, all("pk"))).scans().get(0).size());
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    private static int claim(IndexStore store, CountDownLatch gate, String id, String key) throws Exception {
-        gate.await();
-        try {
-            store.commit(new Commit("", id, List.of(put("pk", key, "aa"))));
-            return 1;
-        } catch (IndexStore.Conflict expected) {
-            return 0;
-        }
+            assertEquals(1, a.get(10, TimeUnit.SECONDS).rows());
+            assertEquals(1, b.get(10, TimeUnit.SECONDS).rows());
+            assertEquals(first.read(read(50, all())), second.read(read(50, all())));
+            assertEquals(2, second.read(read(50, all())).scans().get(0).size());
+        } finally { pool.shutdownNow(); }
     }
 
     @Test public void incompleteAndCorruptFramesFailClosedWithoutRepair() throws Exception {
         for (boolean corrupt : List.of(false, true)) {
             var path = temporary.newFolder().toPath();
             try (var store = new IndexStore(path)) {
-                store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"))));
+                store.write(write(put("01", 10, "aa")));
             }
             var journal = path.resolve("journal");
             byte[] bytes = Files.readAllBytes(journal);
@@ -146,17 +111,17 @@ public class IndexStoreTest {
     @Test public void incompleteTailStopsAlreadyOpenReader() throws Exception {
         var path = temporary.newFolder().toPath();
         try (var store = new IndexStore(path)) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"))));
+            store.write(write(put("01", 10, "aa")));
             Files.write(path.resolve("journal"), new byte[]{0, 0}, java.nio.file.StandardOpenOption.APPEND);
-            assertThrows(IOException.class, store::head);
-            assertThrows(IOException.class, () -> store.read(read("a", all("pk"))));
+            assertThrows(IOException.class, store::stats);
+            assertThrows(IOException.class, () -> store.read(read(10, all())));
         }
     }
 
-    @Test public void readerWaitsForWholeTransactionWhilePublisherHoldsLock() throws Exception {
+    @Test public void readerWaitsForCompleteJournalFrameWhilePublisherHoldsLock() throws Exception {
         var donor = temporary.newFolder().toPath();
         try (var store = new IndexStore(donor)) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"), put("secondary", "1001", "01"))));
+            store.write(write(put("1001", 10, "aa"), put("2001", 10, "01")));
         }
         byte[] complete = Files.readAllBytes(donor.resolve("journal"));
         var path = temporary.newFolder().toPath();
@@ -173,7 +138,7 @@ public class IndexStoreTest {
                 var started = new CountDownLatch(1);
                 result = pool.submit(() -> {
                     started.countDown();
-                    return reader.read(read(null, all("pk"), all("secondary")));
+                    return reader.read(read(10, point("1001"), point("2001")));
                 });
                 assertTrue(started.await(1, TimeUnit.SECONDS));
                 assertThrows(TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
@@ -182,29 +147,40 @@ public class IndexStoreTest {
                 journal.force(true);
             }
             var visible = result.get(5, TimeUnit.SECONDS);
-            assertEquals("a", visible.at());
-            assertEquals(List.of(new Entry("01", "aa", "a")), visible.scans().get(0));
-            assertEquals(List.of(new Entry("1001", "01", "a")), visible.scans().get(1));
+            assertEquals(10, visible.ts());
+            assertEquals(List.of(new Entry("1001", 10, "aa")), visible.scans().get(0));
+            assertEquals(List.of(new Entry("2001", 10, "01")), visible.scans().get(1));
         } finally {
             pool.shutdownNow();
         }
     }
 
+
     @Test public void requestValidationPrecedesAnyAppend() throws Exception {
-        assertThrows(IllegalArgumentException.class, () -> put("pk", "0", "aa"));
-        assertThrows(IllegalArgumentException.class, () -> put("pk", "FF", "aa"));
-        assertThrows(IllegalArgumentException.class, () -> put("pk", "01", null));
-        assertThrows(IllegalArgumentException.class, () -> new Mutation("pk", "01", "aa", true));
-        assertThrows(IllegalArgumentException.class, () -> new Commit("a", "a", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> put("0", 0, "aa"));
+        assertThrows(IllegalArgumentException.class, () -> put("FF", 0, "aa"));
+        assertThrows(IllegalArgumentException.class, () -> put("01", -1, "aa"));
+        assertThrows(IllegalArgumentException.class, () -> new Scan("ff", true, "00", true, false, 1));
+        assertThrows(IllegalArgumentException.class, () -> read(-1, all()));
         var path = temporary.newFolder().toPath();
         try (var store = new IndexStore(path)) {
-            long before = Files.size(path.resolve("journal"));
-            var mutations = new ArrayList<Mutation>();
-            String value = "aa".repeat(65536);
-            for (int i = 0; i < 65; i++) mutations.add(put("pk", "01", value));
-            assertThrows(IllegalArgumentException.class, () -> store.commit(new Commit("", "a", mutations)));
-            assertEquals(before, Files.size(path.resolve("journal")));
-            assertEquals("", store.head().id());
+            var rows = new ArrayList<Mutation>();
+            for (int i = 0; i < 65; i++) rows.add(put(String.format("%04x", i), 0, "aa".repeat(65536)));
+            assertThrows(IllegalArgumentException.class, () -> store.write(new Write(rows)));
+            assertEquals(8, Files.size(path.resolve("journal")));
         }
+    }
+
+    @Test public void bindingRemainsAStoreGuardAndOldJournalIsRejected() throws Exception {
+        var path = temporary.newFolder().toPath();
+        try (var a = new IndexStore(path); var b = new IndexStore(path)) {
+            assertEquals(a.bind(new Binding("input-a")).identity(), b.bind(new Binding("input-a")).identity());
+            assertThrows(IndexStore.Conflict.class, () -> b.bind(new Binding("input-b")));
+        }
+        try (var reopened = new IndexStore(path)) { reopened.bind(new Binding("input-a")); }
+        var old = temporary.newFolder().toPath();
+        Files.writeString(old.resolve("journal"), "RELIVE\r\n");
+        assertThrows(IOException.class, () -> new IndexStore(old));
+        assertEquals("RELIVE\r\n", Files.readString(old.resolve("journal")));
     }
 }

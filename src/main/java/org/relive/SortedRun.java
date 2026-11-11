@@ -20,27 +20,14 @@ import static java.nio.file.StandardOpenOption.*;
 
 /** Immutable ordered records in checksummed blocks, with a sparse block directory and a Bloom filter. */
 final class SortedRun implements AutoCloseable {
-    private static final byte[] MAGIC = "RELVSST\n".getBytes(StandardCharsets.US_ASCII);
-    record Row(String index, String key, long revision, String value, String commit, String identity) implements Comparable<Row> {
-        Row(String index, String key, long revision, String value, String commit) {
-            this(index, key, revision, value, commit, key);
-        }
-        Row {
-            if (identity == null) throw new IllegalArgumentException("Missing row identity");
-            if (revision < 1) throw new IllegalArgumentException("Invalid row revision");
-            Protocol.name(commit, false);
-            if (index != null && index.isEmpty()) {
-                Protocol.name(key, false);
-                if (value == null || !value.matches("[0-9a-f]{64}"))
-                    throw new IllegalArgumentException("Invalid commit digest");
-            } else new Protocol.Mutation(index, key, value, value == null, identity);
-        }
+    private static final byte[] MAGIC = "RELVKVS\n".getBytes(StandardCharsets.US_ASCII);
+    record Row(String key, long ts, String value) implements Comparable<Row> {
+        Row { new Protocol.Mutation(key, ts, value); }
         @Override public int compareTo(Row other) {
-            int c = index.compareTo(other.index);
-            if (c == 0) c = key.compareTo(other.key);
-            return c == 0 ? Long.compare(revision, other.revision) : c;
+            int c = key.compareTo(other.key);
+            return c == 0 ? Long.compare(other.ts, ts) : c;
         }
-        long charge() { return 256L + 2L * (index.length() + key.length() + identity.length() + commit.length() + (value == null ? 0 : value.length())); }
+        long charge() { return 192L + 2L * (key.length() + (value == null ? 0 : value.length())); }
     }
 
     @FunctionalInterface interface Rows { Row next() throws IOException; }
@@ -49,7 +36,8 @@ final class SortedRun implements AutoCloseable {
     // Block directory and Bloom filter, loaded once per open file; the rows stay on disk.
     private final long[] blockOffsets, firstOrdinals, bloom;
     private final int[] blockLengths;
-    private final String[] firstIndexes, firstKeys;
+    private final String[] firstKeys;
+    private final long[] firstTimestamps;
     private final long count;
     // Owners and active readers; the channel closes when the last one releases.
     private final java.util.concurrent.atomic.AtomicInteger references = new java.util.concurrent.atomic.AtomicInteger(1);
@@ -81,7 +69,7 @@ final class SortedRun implements AutoCloseable {
             blockOffsets = new long[blocks];
             blockLengths = new int[blocks];
             firstOrdinals = new long[blocks + 1];
-            firstIndexes = new String[blocks];
+            firstTimestamps = new long[blocks];
             firstKeys = new String[blocks];
             long end = 8;
             for (int b = 0; b < blocks; b++) {
@@ -92,9 +80,11 @@ final class SortedRun implements AutoCloseable {
                     throw new IOException("Invalid sorted block directory");
                 end += blockLengths[b] + 4L;
                 firstOrdinals[b + 1] = firstOrdinals[b] + rows;
-                String index = text(bytes);
-                firstIndexes[b] = b > 0 && index.equals(firstIndexes[b - 1]) ? firstIndexes[b - 1] : index;
                 firstKeys[b] = text(bytes);
+                firstTimestamps[b] = bytes.getLong();
+                new Row(firstKeys[b], firstTimestamps[b], null);
+                if (b > 0 && compare(firstKeys[b - 1], firstTimestamps[b - 1], firstKeys[b], firstTimestamps[b]) >= 0)
+                    throw new IOException("Unordered sorted block directory");
             }
             if (end != directory) throw new IOException("Sorted blocks do not reach the directory");
             count = firstOrdinals[blocks];
@@ -111,9 +101,9 @@ final class SortedRun implements AutoCloseable {
     long count() { return count; }
 
     /** False only when no version of this key is in the file. */
-    boolean mayContain(String index, String key) { return mayContain(hash(index, key)); }
+    boolean mayContain(String key) { return mayContain(hash(key)); }
 
-    /** As {@link #mayContain(String, String)} with {@link #hash}, so one lookup hashes its key once. */
+    /** As {@link #mayContain(String)} with {@link #hash}, so one lookup hashes its key once. */
     boolean mayContain(long hash) {
         int base = block(bloom, hash);
         long bit = hash, step = Long.rotateLeft(hash, 21) | 1;
@@ -147,7 +137,7 @@ final class SortedRun implements AutoCloseable {
                 if (slots[i + 1] - slots[i] < 5 || bytes.getInt(slots[i]) != slots[i + 1] - slots[i] - 4)
                     throw new IOException("Invalid sorted row offset");
             Row first = decode(bytes, slots, 0);
-            if (!first.index().equals(firstIndexes[block]) || !first.key().equals(firstKeys[block]))
+            if (!first.key().equals(firstKeys[block]) || first.ts() != firstTimestamps[block])
                 throw new IOException("Sorted block does not match its directory");
             cache.number = block;
             cache.rows = bytes;
@@ -159,7 +149,7 @@ final class SortedRun implements AutoCloseable {
     private static Row decode(ByteBuffer rows, int[] slots, int slot) throws IOException {
         int start = slots[slot] + 4, length = slots[slot + 1] - start;
         try {
-            Row result = Protocol.JSON.fromJson(new String(rows.array(), start, length, StandardCharsets.UTF_8), Row.class);
+            Row result = Protocol.decode(new String(rows.array(), start, length, StandardCharsets.UTF_8), Row.class);
             if (result == null) throw new IllegalArgumentException("Missing sorted row");
             return result;
         } catch (RuntimeException error) {
@@ -167,18 +157,19 @@ final class SortedRun implements AutoCloseable {
         }
     }
 
-    private static boolean before(String rowIndex, String rowKey, String index, String key, boolean after) {
-        int c = rowIndex.compareTo(index);
-        if (c == 0) c = key == null ? (after ? -1 : 1) : rowKey.compareTo(key);
-        return c < 0 || c == 0 && after;
+    private static int compare(String key, long ts, String otherKey, long otherTs) {
+        int c = key.compareTo(otherKey);
+        return c != 0 ? c : Long.compare(otherTs, ts);
     }
 
-    /** The first ordinal not before the target; the block directory narrows it to one block. */
-    private long seek(Block cache, String index, String key, boolean after) throws IOException {
+    /** The first row at/after a (key, descending timestamp) target, or strictly after it. */
+    private long seek(Block cache, String key, long ts, boolean after) throws IOException {
+        if (key == null) return after ? count : 0;
         int low = 0, high = firstKeys.length;
         while (low < high) {
             int mid = (low + high) >>> 1;
-            if (before(firstIndexes[mid], firstKeys[mid], index, key, after)) low = mid + 1;
+            int c = compare(firstKeys[mid], firstTimestamps[mid], key, ts);
+            if (c < 0 || c == 0 && after) low = mid + 1;
             else high = mid;
         }
         if (low == 0) return 0;
@@ -186,18 +177,42 @@ final class SortedRun implements AutoCloseable {
         while (first < last) {
             int mid = (first + last) >>> 1;
             Row row = row(cache, block, mid);
-            if (before(row.index(), row.key(), index, key, after)) first = mid + 1;
+            int c = compare(row.key(), row.ts(), key, ts);
+            if (c < 0 || c == 0 && after) first = mid + 1;
             else last = mid;
         }
         return firstOrdinals[block] + first;
     }
 
-    Rows rows(String index, String lower, boolean lowerInclusive, String upper, boolean upperInclusive,
+    Rows rows(String lower, boolean lowerInclusive, String upper, boolean upperInclusive,
               boolean descending) throws IOException {
         var cache = new Block();
-        long begin = seek(cache, index, lower, lower != null && !lowerInclusive);
-        long end = seek(cache, index, upper, upper == null || upperInclusive);
+        long begin = seek(cache, lower, lowerInclusive ? Long.MAX_VALUE : 0, lower != null && !lowerInclusive);
+        long end = seek(cache, upper, upperInclusive ? 0 : Long.MAX_VALUE, upper == null || upperInclusive);
         return cursor(cache, begin, end, descending);
+    }
+
+    /** One candidate per logical key, including tombstones; seek over both newer and older history. */
+    Rows visible(Protocol.Scan scan, long ts) throws IOException {
+        var cache = new Block();
+        long begin = seek(cache, scan.lower(), scan.lowerInclusive() ? Long.MAX_VALUE : 0,
+                scan.lower() != null && !scan.lowerInclusive());
+        long end = seek(cache, scan.upper(), scan.upperInclusive() ? 0 : Long.MAX_VALUE,
+                scan.upper() == null || scan.upperInclusive());
+        return new Rows() {
+            long current = scan.descending() ? end - 1 : begin;
+            public Row next() throws IOException {
+                while (current >= begin && current < end) {
+                    String key = row(cache, current).key();
+                    long at = seek(cache, key, ts, false);
+                    Row candidate = at < end ? row(cache, at) : null;
+                    current = scan.descending() ? seek(cache, key, Long.MAX_VALUE, false) - 1
+                            : seek(cache, key, 0, true);
+                    if (candidate != null && candidate.key().equals(key)) return candidate;
+                }
+                return null;
+            }
+        };
     }
 
     Rows all() { return cursor(new Block(), 0, count, false); }
@@ -250,7 +265,7 @@ final class SortedRun implements AutoCloseable {
      * positive {@code splitBytes}, the file ends at the first new key after that size; the rest stays in {@code rows}.
      */
     static Layout.Run write(Path path, Peeking rows, long keys, int level, long splitBytes) throws IOException {
-        var bounds = new java.util.TreeMap<String, Layout.Bounds>();
+        String lower = null, upper = null;
         long[] bloom = new long[8 * (int) Math.min(1L << 25, Math.max(1, (Math.max(1, keys) * BLOOM_BITS_PER_KEY + 511) / 512))];
         // shortcut: the block directory is held in memory while writing; spool it before multi-GiB files.
         var directory = new java.io.ByteArrayOutputStream();
@@ -267,7 +282,7 @@ final class SortedRun implements AutoCloseable {
             Row previous = null, first = null;
             for (Row row = rows.next(); ; row = rows.next()) {
                 if (row != null && splitBytes > 0 && previous != null && offset + block.size() >= splitBytes
-                        && !(previous.index().equals(row.index()) && previous.key().equals(row.key()))) {
+                        && !previous.key().equals(row.key())) {
                     rows.push(row);
                     row = null;
                 }
@@ -280,8 +295,8 @@ final class SortedRun implements AutoCloseable {
                     entries.writeLong(offset);
                     entries.writeInt(payload.length);
                     entries.writeInt(slots.size());
-                    text(entries, first.index());
                     text(entries, first.key());
+                    entries.writeLong(first.ts());
                     offset += payload.length + 4L;
                     blocks++;
                     block.reset();
@@ -290,12 +305,12 @@ final class SortedRun implements AutoCloseable {
                 }
                 if (row == null) break;
                 if (previous != null && previous.compareTo(row) >= 0) throw new IOException("Unordered or duplicate sorted row");
-                var lower = bounds.get(row.index());
-                bounds.put(row.index(), new Layout.Bounds(lower == null ? row.key() : lower.lower(), row.key()));
+                if (lower == null) lower = row.key();
+                upper = row.key();
                 byte[] payload = Protocol.JSON.toJson(row).getBytes(StandardCharsets.UTF_8);
                 if (payload.length > Protocol.MAX_BYTES) throw new IOException("Sorted row too large");
-                if (previous == null || !previous.index().equals(row.index()) || !previous.key().equals(row.key()))
-                    add(bloom, hash(row.index(), row.key()));
+                if (previous == null || !previous.key().equals(row.key()))
+                    add(bloom, hash(row.key()));
                 if (first == null) first = row;
                 slots.add(block.size());
                 blockOutput.writeInt(payload.length);
@@ -314,7 +329,7 @@ final class SortedRun implements AutoCloseable {
             output.flush();
             channel.force(true);
         }
-        return new Layout.Run(path.getFileName().toString(), level, java.nio.file.Files.size(path), bounds);
+        return new Layout.Run(path.getFileName().toString(), level, java.nio.file.Files.size(path), new Layout.Bounds(lower, upper));
     }
 
     private static void add(long[] bloom, long hash) {
@@ -324,10 +339,8 @@ final class SortedRun implements AutoCloseable {
     }
 
     /** FNV-1a with a murmur3 finalizer; persisted in files, so it must not depend on String.hashCode. */
-    static long hash(String index, String key) {
+    static long hash(String key) {
         long h = 0xcbf29ce484222325L;
-        for (int i = 0; i < index.length(); i++) h = (h ^ index.charAt(i)) * 0x100000001b3L;
-        h = (h ^ ' ') * 0x100000001b3L;
         for (int i = 0; i < key.length(); i++) h = (h ^ key.charAt(i)) * 0x100000001b3L;
         h ^= h >>> 33; h *= 0xff51afd7ed558ccdL; h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;
         return h ^ h >>> 33;

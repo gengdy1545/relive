@@ -20,7 +20,7 @@ import static org.relive.IndexStoreTest.*;
 public class ConcurrencyTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    private static Throwable failure(CompletableFuture<Head> result) throws InterruptedException {
+    private static Throwable failure(CompletableFuture<Ack> result) throws InterruptedException {
         try {
             result.get();
             return null;
@@ -29,36 +29,60 @@ public class ConcurrencyTest {
         }
     }
 
-    @Test public void pipelinedChainFailsFromItsFirstRejectedCommit() throws Exception {
+    @Test public void conflictingVersionDoesNotRejectIndependentQueuedWrites() throws Exception {
         try (var store = new IndexStore(temporary.newFolder().toPath())) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"))));
-            var wrongParent = store.commitAsync(new Commit("missing", "b", List.of(put("pk", "02", "bb"))));
-            var dependent = store.commitAsync(new Commit("b", "c", List.of(put("pk", "03", "cc"))));
-            var further = store.commitAsync(new Commit("c", "d", List.of(put("pk", "04", "dd"))));
-            for (var result : List.of(wrongParent, dependent, further))
-                assertTrue(failure(result) instanceof IndexStore.Conflict);
-            assertEquals("a", store.head().id());
-
-            var first = new Commit("a", "b", List.of(put("pk", "02", "bb")));
-            var results = List.of(store.commitAsync(first), store.commitAsync(first),
-                    store.commitAsync(new Commit("a", "b", List.of(put("pk", "02", "ee")))),
-                    store.commitAsync(new Commit("b", "c", List.of(put("pk", "03", "cc")))));
-            assertNull(failure(results.get(0)));
-            assertNull(failure(results.get(1)));
-            assertTrue(failure(results.get(2)) instanceof IndexStore.Conflict);
-            assertNull(failure(results.get(3)));
-            assertEquals(List.of(new Entry("01", "aa", "a"), new Entry("02", "bb", "b"), new Entry("03", "cc", "c")),
-                    store.read(read(null, all("pk"))).scans().get(0));
+            store.write(write(put("01", 10, "aa")));
+            var results = List.of(store.writeAsync(write(put("01", 10, "bb"))),
+                    store.writeAsync(write(put("02", 2, "cc"))),
+                    store.writeAsync(write(put("02", 2, "cc"))),
+                    store.writeAsync(write(put("01", 20, "dd"))));
+            assertTrue(failure(results.get(0)) instanceof IndexStore.Conflict);
+            for (int i = 1; i < results.size(); i++) assertNull(failure(results.get(i)));
+            assertEquals(List.of(new Entry("01", 20, "dd"), new Entry("02", 2, "cc")),
+                    store.read(read(20, all())).scans().get(0));
         }
     }
 
-    /**
-     * Each commit i writes keys i and 0x8000+i; acknowledged commits are visible, also through a second
-     * handle that must notice the other handle's frames, and commits are never split.
-     */
-    @Test(timeout = 60000) public void readsSeeAcknowledgedCommitsWholeDuringFlushAndCompaction() throws Exception {
+    @Test(timeout = 20000) public void slowReaderKeepsMemoryAndFilesWhileOlderTimestampsArrive() throws Exception {
         var path = temporary.newFolder().toPath();
-        int commits = 1500;
+        var executor = Executors.newSingleThreadExecutor();
+        try (var store = new IndexStore(path)) {
+            store.write(write(put("01", 10, "aa"))); store.flush();
+            store.write(write(put("02", 10, "bb"))); store.flush();
+            store.write(write(put("03", 10, "cc")));
+            var selected = new java.util.concurrent.CountDownLatch(1);
+            var resume = new java.util.concurrent.CountDownLatch(1);
+            var rows = new ArrayList<Entry>();
+            var reading = executor.submit(() -> {
+                store.stream(read(100, all()), new IndexStore.ReadSink() {
+                    public void begin(long ts, int scans) {
+                        selected.countDown();
+                        try { assertTrue(resume.await(10, TimeUnit.SECONDS)); }
+                        catch (InterruptedException e) { throw new AssertionError(e); }
+                    }
+                    public void entry(int scan, Entry entry) { rows.add(entry); }
+                });
+                return null;
+            });
+            try {
+                assertTrue(selected.await(5, TimeUnit.SECONDS));
+                store.write(write(put("03", 20, "dd"), delete("01", 20)));
+                store.flush(); store.compact();
+            } finally { resume.countDown(); }
+            reading.get(5, TimeUnit.SECONDS);
+            assertEquals(List.of(new Entry("01", 10, "aa"), new Entry("02", 10, "bb"), new Entry("03", 10, "cc")), rows);
+            assertEquals(List.of(new Entry("02", 10, "bb"), new Entry("03", 20, "dd")),
+                    store.read(read(100, all())).scans().get(0));
+        } finally { executor.shutdownNow(); }
+    }
+
+    /**
+     * Each batch i writes keys i and 0x8000+i; acknowledged batches are visible, also through a second
+     * handle that must notice the other handle's frames, and batches are never split.
+     */
+    @Test(timeout = 60000) public void readsSeeAcknowledgedWritesWholeDuringFlushAndCompaction() throws Exception {
+        var path = temporary.newFolder().toPath();
+        int batches = 1500;
         var acknowledged = new AtomicInteger();
         var stop = new AtomicBoolean();
         var executor = Executors.newFixedThreadPool(6);
@@ -70,15 +94,15 @@ public class ConcurrencyTest {
                 int reads = 0;
                 while (!stop.get()) {
                     int floor = acknowledged.get();
-                    var rows = handle.read(read(null, new Scan("pk", null, false, null, false, false, 0))).scans().get(0);
+                    var rows = handle.read(read(Long.MAX_VALUE, all())).scans().get(0);
                     int low = 0, high = 0;
                     for (var entry : rows) {
                         int key = Integer.parseInt(entry.key(), 16);
                         if (key < 0x8000) { assertEquals(++low, key); assertEquals(entry.key(), entry.value()); }
                         else assertEquals(0x8000 + ++high, key);
                     }
-                    assertEquals("a commit was split", low, high);
-                    assertTrue("acknowledged commit " + floor + " missing, saw " + low, low >= floor);
+                    assertEquals("a batch was split", low, high);
+                    assertTrue("acknowledged batch " + floor + " missing, saw " + low, low >= floor);
                     reads++;
                 }
                 return reads;
@@ -88,16 +112,13 @@ public class ConcurrencyTest {
                 while (!stop.get()) { store.compact(); Thread.sleep(5); }
                 return null;
             });
-            var submitted = new ArrayList<CompletableFuture<Head>>();
-            String parent = "";
-            for (int i = 1; i <= commits; i++) {
-                String id = "c" + i, low = String.format("%04x", i);
+            var submitted = new ArrayList<CompletableFuture<Ack>>();
+            for (int i = 1; i <= batches; i++) {
+                String low = String.format("%04x", i);
                 int number = i;
-                var result = store.commitAsync(new Commit(parent, id,
-                        List.of(put("pk", low, low), put("pk", String.format("%04x", 0x8000 + i), low))));
+                var result = store.writeAsync(write(put(low, i, low), put(String.format("%04x", 0x8000 + i), i, low)));
                 result.thenRun(() -> acknowledged.accumulateAndGet(number, Math::max));
                 submitted.add(result);
-                parent = id;
             }
             for (var result : submitted) result.get(30, TimeUnit.SECONDS);
             Thread.sleep(50);
@@ -106,7 +127,7 @@ public class ConcurrencyTest {
             for (var reader : readers) reads += reader.get(30, TimeUnit.SECONDS);
             compactor.get(30, TimeUnit.SECONDS);
             assertTrue(reads > 0);
-            assertEquals(2 * commits, store.read(read(null, new Scan("pk", null, false, null, false, false, 0))).scans().get(0).size());
+            assertEquals(2 * batches, store.read(read(Long.MAX_VALUE, all())).scans().get(0).size());
             assertTrue(store.stats().flushBytes() > 0);
             assertTrue(store.stats().compactionWriteBytes() > 0);
         } finally {
@@ -114,7 +135,7 @@ public class ConcurrencyTest {
             executor.shutdownNow();
         }
         try (var reopened = new IndexStore(path, 16 * 1024)) {
-            assertEquals("c" + commits, reopened.head().id());
+            assertEquals(2 * batches, reopened.read(read(Long.MAX_VALUE, all())).scans().get(0).size());
         }
     }
 }

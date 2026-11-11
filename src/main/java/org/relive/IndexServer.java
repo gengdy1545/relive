@@ -46,17 +46,16 @@ public final class IndexServer implements AutoCloseable {
             try {
                 String path = exchange.getRequestURI().getPath();
                 String method = exchange.getRequestMethod();
-                if (path.equals("/head") || path.equals("/stats") || path.equals("/describe")) {
+                if (path.equals("/stats") || path.equals("/describe")) {
                     if (!method.equals("GET")) {
                         respond(exchange, 405, new Protocol.Error("Use GET"));
                         return;
                     }
                     result = switch (path) {
-                        case "/head" -> store.head();
                         case "/stats" -> store.stats();
-                        default -> java.util.Map.of("name", "relive-local", "transactionLocalReads", true,
-                                "streamingReads", true, "searchGroups", true, "completeCommitPublication", true,
-                                "durability", "local_fsync", "maxCommitChanges", 10000);
+                        default -> java.util.Map.of("name", "relive-local", "transactionLocalReads", false,
+                                "streamingReads", true, "searchGroups", false, "versionedKeys", true,
+                                "durability", "local_fsync", "maxWriteRows", 10000);
                     };
                 } else if (path.equals("/flush") || path.equals("/compact")) {
                     if (!method.equals("POST")) {
@@ -64,7 +63,7 @@ public final class IndexServer implements AutoCloseable {
                         return;
                     }
                     result = path.equals("/flush") ? store.flush() : store.compact();
-                } else if (java.util.List.of("/commit", "/read", "/stream", "/stage", "/publish", "/bind").contains(path)) {
+                } else if (java.util.List.of("/write", "/read", "/stream", "/bind").contains(path)) {
                     if (!method.equals("POST")) {
                         respond(exchange, 405, new Protocol.Error("Use POST"));
                         return;
@@ -81,9 +80,7 @@ public final class IndexServer implements AutoCloseable {
                         return;
                     }
                     result = switch (path) {
-                        case "/commit" -> store.commit(decode(json, Protocol.Commit.class));
-                        case "/stage" -> store.stage(decode(json, Protocol.Stage.class));
-                        case "/publish" -> store.publish(decode(json, Protocol.Publication.class));
+                        case "/write" -> store.write(decode(json, Protocol.Write.class));
                         case "/bind" -> store.bind(decode(json, Protocol.Binding.class));
                         default -> store.read(decode(json, Protocol.Read.class));
                     };
@@ -100,7 +97,7 @@ public final class IndexServer implements AutoCloseable {
                 result = new Protocol.Error("Invalid request: " + invalid.getMessage());
             } catch (IOException unavailable) {
                 status = 503;
-                result = new Protocol.Error("Storage unavailable; commit outcome may be unknown: " + unavailable.getMessage());
+                result = new Protocol.Error("Storage unavailable; write outcome may be unknown: " + unavailable.getMessage());
             }
             respond(exchange, status, result);
         }
@@ -118,13 +115,13 @@ public final class IndexServer implements AutoCloseable {
         };
         try {
             store.stream(request, new IndexStore.ReadSink() {
-                public void begin(String at, int scans) {
+                public void begin(long ts, int scans) {
                     try {
                         exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson; charset=utf-8");
                         exchange.sendResponseHeaders(200, 0);
                         started[0] = true;
                         counts[0] = new long[scans];
-                        line.accept(java.util.Map.of("at", at, "scans", scans));
+                        line.accept(java.util.Map.of("ts", ts, "scans", scans));
                     } catch (IOException error) { throw new UncheckedIOException(error); }
                 }
                 public void entry(int scan, Protocol.Entry entry) {
@@ -144,12 +141,7 @@ public final class IndexServer implements AutoCloseable {
     }
 
     private static <T> T decode(String json, Class<T> type) {
-        try {
-            return Protocol.JSON.fromJson(json, type);
-        } catch (RuntimeException invalid) {
-            // Gson wraps record constructor validation failures in RuntimeException.
-            throw new IllegalArgumentException("Malformed or invalid " + type.getSimpleName(), invalid);
-        }
+        return Protocol.decode(json, type);
     }
 
     private static void respond(HttpExchange exchange, int status, Object result) throws IOException {

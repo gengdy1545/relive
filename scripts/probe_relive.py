@@ -81,7 +81,7 @@ def main():
                 fields = Path(f"/proc/{process.pid}/stat").read_text().split()
                 cpu += (int(fields[13]) + int(fields[14])) / ticks
             disk = 0
-            for path in args.state.glob("*"):
+            for path in args.state.rglob("*"):
                 try:
                     if path.is_file():
                         disk += path.stat().st_size

@@ -7,7 +7,6 @@ import org.relive.Protocol.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.List;
-import java.util.Map;
 import static org.junit.Assert.*;
 import static org.relive.IndexStoreTest.*;
 
@@ -17,55 +16,46 @@ public class FileSelectionTest {
     @Test public void irrelevantFilesAreNotOpenedButAffectedQueriesFailClosed() throws Exception {
         var path = temporary.newFolder().toPath();
         try (var store = new IndexStore(path)) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa")))); store.flush();
-            store.commit(new Commit("a", "b", List.of(put("pk", "ff", "bb"), put("other", "01", "cc")))); store.flush();
-            var descriptor = Layout.load(path).runs().get(1);
-            var file = path.resolve(descriptor.name()); var held = path.resolve("held");
-            Files.move(file, held);
-            try {
-                // The old all-file path fails here; neither this range nor the head ordinal needs that file.
-                assertEquals(List.of(new Entry("01", "aa", "a")),
-                        store.read(read("b", new Scan("pk", "01", true, "01", true, false, 0))).scans().get(0));
-                assertTrue(store.read(read(null, all("absent"))).scans().get(0).isEmpty());
-                assertThrows(IOException.class, () -> store.read(read(null, all("pk"))));
-            } finally { Files.move(held, file); }
+            store.write(write(put("1001", 10, "aa"))); store.flush();
+            store.write(write(put("10ff", 20, "bb"), put("2001", 20, "cc"))); store.flush();
         }
+        var descriptor = Layout.load(path).runs().get(1);
+        var file = path.resolve(descriptor.name()); var held = path.resolve("held");
+        Files.move(file, held);
+        try (var store = new IndexStore(path)) {
+            assertEquals(List.of(new Entry("1001", 10, "aa")), store.read(read(20, point("1001"))).scans().get(0));
+            assertTrue(store.read(read(20, new Scan("30", true, "40", false, false, 0))).scans().get(0).isEmpty());
+            assertThrows(IOException.class, () -> store.read(read(20, all())));
+        } finally { Files.move(held, file); }
     }
 
-    @Test public void boundsIncludeTombstonesOldVersionsAndAllIndexes() throws Exception {
+    @Test public void boundsIncludeTombstonesOldVersionsAndEncodedNamespaces() throws Exception {
         var path = temporary.newFolder().toPath();
+        var primary = new Scan("10", true, "20", false, false, 0);
+        var secondary = new Scan("20", true, "30", false, false, 0);
         try (var store = new IndexStore(path)) {
-            store.commit(new Commit("", "a", List.of(put("pk", "01", "aa"), put("pk", "10", "bb"), put("other", "ff", "cc"))));
-            store.flush();
-            store.commit(new Commit("a", "b", List.of(delete("pk", "01"), put("pk", "80", "dd")))); store.flush();
+            store.write(write(put("1001", 10, "aa"), put("1010", 10, "bb"), put("20ff", 10, "cc"))); store.flush();
+            store.write(write(delete("1001", 20), put("1080", 20, "dd"))); store.flush();
             var runs = Layout.load(path).runs();
-            assertEquals(new Layout.Bounds("01", "10"), runs.get(0).indexes().get("pk"));
-            assertEquals(new Layout.Bounds("ff", "ff"), runs.get(0).indexes().get("other"));
-            assertEquals(new Layout.Bounds("01", "80"), runs.get(1).indexes().get("pk"));
+            assertEquals(new Layout.Bounds("1001", "20ff"), runs.get(0).bounds());
+            assertEquals(new Layout.Bounds("1001", "1080"), runs.get(1).bounds());
             for (boolean compact : List.of(false, true)) {
                 if (compact) store.compact();
-                assertEquals(List.of(new Entry("01", "aa", "a"), new Entry("10", "bb", "a")),
-                        store.read(read("a", all("pk"))).scans().get(0));
-                var deletedKey = new Scan("pk", "01", true, "01", true, false, 1);
-                assertEquals(List.of(new Entry("01", "aa", "a")), store.read(read("a", deletedKey)).scans().get(0));
-                assertTrue(store.read(read("b", deletedKey)).scans().get(0).isEmpty());
-                assertEquals(List.of(new Entry("10", "bb", "a"), new Entry("80", "dd", "b")),
-                        store.read(read("b", all("pk"))).scans().get(0));
+                assertEquals(List.of(new Entry("1001", 10, "aa"), new Entry("1010", 10, "bb")),
+                        store.read(read(10, primary)).scans().get(0));
+                assertTrue(store.read(read(20, point("1001"))).scans().get(0).isEmpty());
+                assertEquals(List.of(new Entry("20ff", 10, "cc")), store.read(read(20, secondary)).scans().get(0));
                 for (boolean reverse : List.of(false, true)) for (boolean inclusive : List.of(false, true)) {
-                    var scan = new Scan("pk", "10", inclusive, "80", inclusive, reverse, 0);
+                    var scan = new Scan("1010", inclusive, "1080", inclusive, reverse, 0);
                     var expected = !inclusive ? List.of() : reverse
-                            ? List.of(new Entry("80", "dd", "b"), new Entry("10", "bb", "a"))
-                            : List.of(new Entry("10", "bb", "a"), new Entry("80", "dd", "b"));
-                    assertEquals(expected, store.read(read(null, scan)).scans().get(0));
+                            ? List.of(new Entry("1080", 20, "dd"), new Entry("1010", 10, "bb"))
+                            : List.of(new Entry("1010", 10, "bb"), new Entry("1080", 20, "dd"));
+                    assertEquals(expected, store.read(read(20, scan)).scans().get(0));
                 }
-                assertEquals(2, store.read(read(null, all("pk"), all("other"))).scans().get(0).size());
-                assertEquals(List.of(new Entry("ff", "cc", "a")), store.read(read(null, all("other"))).scans().get(0));
             }
         }
         try (var reopened = new IndexStore(path)) {
-            assertEquals(List.of(new Entry("01", "aa", "a"), new Entry("10", "bb", "a")),
-                    reopened.read(read("a", all("pk"))).scans().get(0));
-            assertThrows(IndexStore.Conflict.class, () -> reopened.read(read("unknown", all("pk"))));
+            assertEquals(List.of(new Entry("1001", 10, "aa")), reopened.read(read(15, point("1001"))).scans().get(0));
         }
     }
 
@@ -86,20 +76,15 @@ public class FileSelectionTest {
         assertFalse(bounds.overlaps(null, false, "10", false));
         assertTrue(bounds.overlaps(null, false, null, false));
         assertThrows(IllegalArgumentException.class, () -> new Layout.Bounds("80", "10"));
-        assertThrows(IllegalArgumentException.class, () -> new Layout.Run("00000000-0000-0000-0000-000000000000.sst", 0, 1, Map.of()));
+        assertThrows(IllegalArgumentException.class, () -> new Layout.Run("00000000-0000-0000-0000-000000000000.sst", 0, 1, null));
     }
 
-    @Test public void levelOneFilesMustNotOverlapEvenAtOneKey() {
-        var a = new Layout.Run("00000000-0000-0000-0000-000000000001.sst", 1, 1, Map.of("pk", new Layout.Bounds("01", "10")));
-        var b = new Layout.Run("00000000-0000-0000-0000-000000000002.sst", 1, 1, Map.of("pk", new Layout.Bounds("10", "20")));
-        var c = new Layout.Run("00000000-0000-0000-0000-000000000003.sst", 1, 1, Map.of("pk", new Layout.Bounds("11", "20")));
-        var metadata = new Layout.Run("00000000-0000-0000-0000-000000000004.sst", 1, 1, Map.of("", new Layout.Bounds("c1", "c2")));
-        var empty = Layout.empty();
-        assertThrows(IllegalArgumentException.class, () -> new Layout(1, 8, 0, "", 0, 0, 0, 0, List.of(a, b)));
-        var disjoint = new Layout(1, 8, 0, "", 0, 0, 0, 0, List.of(c, metadata, a));
-        assertEquals(3, disjoint.runs().size());
-        // Level-0 files may overlap anything.
-        new Layout(1, 8, 0, "", 0, 0, 0, 0, List.of(a, new Layout.Run(b.name(), 0, 1, b.indexes())));
-        assertEquals(0, empty.runs().size());
+    @Test public void levelOneFilesMustNotOverlapEvenAtOneLogicalKey() {
+        var a = new Layout.Run("00000000-0000-0000-0000-000000000001.sst", 1, 1, new Layout.Bounds("01", "10"));
+        var b = new Layout.Run("00000000-0000-0000-0000-000000000002.sst", 1, 1, new Layout.Bounds("10", "20"));
+        var c = new Layout.Run("00000000-0000-0000-0000-000000000003.sst", 1, 1, new Layout.Bounds("11", "20"));
+        assertThrows(IllegalArgumentException.class, () -> new Layout(1, 8, 0, 0, 0, 0, List.of(a, b)));
+        assertEquals(2, new Layout(1, 8, 0, 0, 0, 0, List.of(c, a)).runs().size());
+        new Layout(1, 8, 0, 0, 0, 0, List.of(a, new Layout.Run(b.name(), 0, 1, b.bounds())));
     }
 }
