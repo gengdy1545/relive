@@ -15,32 +15,64 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Loopback-only HTTP service for the single-machine multi-publisher prototype. */
+/** Loopback HTTP service backed exclusively by shared NFS and object storage. */
 public final class IndexServer implements AutoCloseable {
     private final IndexStore store;
     private final HttpServer server;
-    private static final int WORKERS = Integer.getInteger("relive.http.workers", 4);
+    private static final int WORKERS = StorageConfig.HTTP_WORKERS;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(WORKERS, WORKERS, 0, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(64));
+            new ArrayBlockingQueue<>(4096));
+    /** Accepts exchanges and serves /stats and /describe, so observers never queue behind data requests. */
+    private final ThreadPoolExecutor control = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(4096));
+    /** Sends write responses when their group commit completes, so a write does not park a data worker. */
+    private final java.util.concurrent.ExecutorService replies = java.util.concurrent.Executors.newFixedThreadPool(2, task -> {
+        var thread = new Thread(task, "relive-http-reply");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final java.util.Set<String> DATA = java.util.Set.of("/write", "/stream", "/bind", "/flush", "/compact");
 
-    public IndexServer(Path directory, int port) throws IOException {
-        store = new IndexStore(directory);
+    public IndexServer(StorageConfig config, int port) throws IOException {
+        this(new IndexStore(config), port);
+    }
+
+    IndexServer(IndexStore store, int port) throws IOException {
+        this.store = store;
         try {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 64);
-            server.setExecutor(workers);
-            server.createContext("/", this::handle);
+            server.setExecutor(control);
+            server.createContext("/", this::dispatch);
             server.start();
         } catch (IOException | RuntimeException error) {
             store.close();
             workers.shutdownNow();
+            control.shutdownNow();
+            replies.shutdownNow();
             throw error;
         }
     }
 
     public String address() { return "http://127.0.0.1:" + server.getAddress().getPort(); }
 
+    private void dispatch(HttpExchange exchange) throws IOException {
+        if (!DATA.contains(exchange.getRequestURI().getPath())) {
+            handle(exchange);
+            return;
+        }
+        try {
+            workers.execute(() -> {
+                try { handle(exchange); }
+                catch (IOException disconnected) { /* handle closed the exchange; the client sees the failure */ }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
+            try (exchange) { respond(exchange, 503, new Protocol.Error("Too many concurrent requests")); }
+        }
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
-        try (exchange) {
+        java.util.concurrent.CompletableFuture<Protocol.Ack> deferred = null;
+        try {
             Object result;
             int status = 200;
             try {
@@ -53,9 +85,10 @@ public final class IndexServer implements AutoCloseable {
                     }
                     result = switch (path) {
                         case "/stats" -> store.stats();
-                        default -> java.util.Map.of("name", "relive-local", "transactionLocalReads", false,
+                        default -> java.util.Map.of("name", "relive", "transactionLocalReads", false,
                                 "streamingReads", true, "searchGroups", false, "versionedKeys", true,
-                                "durability", "local_fsync", "maxWriteRows", 10000);
+                                "durability", "shared_nfs_fsync", "levelOneStorage", "object_storage", "maxWriteRows", 10000,
+                                "location", store.storageLocation(), "readConcurrency", WORKERS);
                     };
                 } else if (path.equals("/flush") || path.equals("/compact")) {
                     if (!method.equals("POST")) {
@@ -63,7 +96,7 @@ public final class IndexServer implements AutoCloseable {
                         return;
                     }
                     result = path.equals("/flush") ? store.flush() : store.compact();
-                } else if (java.util.List.of("/write", "/read", "/stream", "/bind").contains(path)) {
+                } else if (java.util.List.of("/write", "/stream", "/bind").contains(path)) {
                     if (!method.equals("POST")) {
                         respond(exchange, 405, new Protocol.Error("Use POST"));
                         return;
@@ -76,14 +109,14 @@ public final class IndexServer implements AutoCloseable {
                     String json = StandardCharsets.UTF_8.newDecoder()
                             .onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
                     if (path.equals("/stream")) {
-                        stream(exchange, decode(json, Protocol.Read.class));
+                        stream(exchange, Protocol.decode(json, Protocol.Read.class));
                         return;
                     }
-                    result = switch (path) {
-                        case "/write" -> store.write(decode(json, Protocol.Write.class));
-                        case "/bind" -> store.bind(decode(json, Protocol.Binding.class));
-                        default -> store.read(decode(json, Protocol.Read.class));
-                    };
+                    if (path.equals("/write")) {
+                        deferred = store.writeAsync(Protocol.decode(json, Protocol.Write.class));
+                        return;
+                    }
+                    result = store.bind(Protocol.decode(json, Protocol.Binding.class));
                 } else {
                     respond(exchange, 404, new Protocol.Error("Unknown endpoint"));
                     return;
@@ -100,6 +133,22 @@ public final class IndexServer implements AutoCloseable {
                 result = new Protocol.Error("Storage unavailable; write outcome may be unknown: " + unavailable.getMessage());
             }
             respond(exchange, status, result);
+        } finally {
+            if (deferred == null) exchange.close();
+            else deferred.whenCompleteAsync((ack, error) -> reply(exchange, ack, error), replies);
+        }
+    }
+
+    /** Same statuses as synchronous requests: 409 conflict, 400 invalid, 503 unknown outcome. */
+    private static void reply(HttpExchange exchange, Protocol.Ack ack, Throwable error) {
+        try (exchange) {
+            Throwable cause = error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error;
+            if (cause == null) respond(exchange, 200, ack);
+            else if (cause instanceof IndexStore.Conflict conflict) respond(exchange, 409, new Protocol.Error(conflict.getMessage()));
+            else if (cause instanceof IllegalArgumentException invalid) respond(exchange, 400, new Protocol.Error("Invalid request: " + invalid.getMessage()));
+            else respond(exchange, 503, new Protocol.Error("Storage unavailable; write outcome may be unknown: " + cause.getMessage()));
+        } catch (IOException disconnected) {
+            // The client sees a missing response; the write outcome stays unknown to it.
         }
     }
 
@@ -140,10 +189,6 @@ public final class IndexServer implements AutoCloseable {
         }
     }
 
-    private static <T> T decode(String json, Class<T> type) {
-        return Protocol.decode(json, type);
-    }
-
     private static void respond(HttpExchange exchange, int status, Object result) throws IOException {
         byte[] bytes = Protocol.JSON.toJson(result).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
@@ -155,12 +200,14 @@ public final class IndexServer implements AutoCloseable {
     public void close() throws IOException {
         server.stop(0);
         workers.shutdownNow();
+        control.shutdownNow();
         store.close();
+        replies.shutdown();
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2) throw new IllegalArgumentException("Usage: java -jar relive.jar DIRECTORY PORT");
-        var service = new IndexServer(Path.of(args[0]), Integer.parseInt(args[1]));
+        if (args.length != 2) throw new IllegalArgumentException("Usage: java -jar relive.jar CONFIG.json PORT");
+        var service = new IndexServer(StorageConfig.load(Path.of(args[0])), Integer.parseInt(args[1]));
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
                 service.close();

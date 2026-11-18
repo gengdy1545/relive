@@ -9,23 +9,25 @@ import java.nio.file.Files;
 import java.util.List;
 import static org.junit.Assert.*;
 import static org.relive.IndexStoreTest.*;
+import static org.relive.TestStores.collect;
+import static org.relive.TestStores.writeAndWait;
 
 public class FileSelectionTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
     @Test public void irrelevantFilesAreNotOpenedButAffectedQueriesFailClosed() throws Exception {
         var path = temporary.newFolder().toPath();
-        try (var store = new IndexStore(path)) {
-            store.write(write(put("1001", 10, "aa"))); store.flush();
-            store.write(write(put("10ff", 20, "bb"), put("2001", 20, "cc"))); store.flush();
+        try (var store = TestStores.open(path)) {
+            writeAndWait(store, write(put("1001", 10, "aa"))); store.flush();
+            writeAndWait(store, write(put("10ff", 20, "bb"), put("2001", 20, "cc"))); store.flush();
         }
-        var descriptor = Layout.load(path).runs().get(1);
+        var descriptor = TestStores.layout(path).runs().get(1);
         var file = path.resolve(descriptor.name()); var held = path.resolve("held");
         Files.move(file, held);
-        try (var store = new IndexStore(path)) {
-            assertEquals(List.of(new Entry("1001", 10, "aa")), store.read(read(20, point("1001"))).scans().get(0));
-            assertTrue(store.read(read(20, new Scan("30", true, "40", false, false, 0))).scans().get(0).isEmpty());
-            assertThrows(IOException.class, () -> store.read(read(20, all())));
+        try (var store = TestStores.open(path)) {
+            assertEquals(List.of(new Entry("1001", 10, "aa")), collect(store, read(20, point("1001"))).scans().get(0));
+            assertTrue(collect(store, read(20, new Scan("30", true, "40", false, false, 0))).scans().get(0).isEmpty());
+            assertThrows(IOException.class, () -> collect(store, read(20, all())));
         } finally { Files.move(held, file); }
     }
 
@@ -33,29 +35,29 @@ public class FileSelectionTest {
         var path = temporary.newFolder().toPath();
         var primary = new Scan("10", true, "20", false, false, 0);
         var secondary = new Scan("20", true, "30", false, false, 0);
-        try (var store = new IndexStore(path)) {
-            store.write(write(put("1001", 10, "aa"), put("1010", 10, "bb"), put("20ff", 10, "cc"))); store.flush();
-            store.write(write(delete("1001", 20), put("1080", 20, "dd"))); store.flush();
-            var runs = Layout.load(path).runs();
+        try (var store = TestStores.open(path)) {
+            writeAndWait(store, write(put("1001", 10, "aa"), put("1010", 10, "bb"), put("20ff", 10, "cc"))); store.flush();
+            writeAndWait(store, write(delete("1001", 20), put("1080", 20, "dd"))); store.flush();
+            var runs = TestStores.layout(path).runs();
             assertEquals(new Layout.Bounds("1001", "20ff"), runs.get(0).bounds());
             assertEquals(new Layout.Bounds("1001", "1080"), runs.get(1).bounds());
             for (boolean compact : List.of(false, true)) {
                 if (compact) store.compact();
                 assertEquals(List.of(new Entry("1001", 10, "aa"), new Entry("1010", 10, "bb")),
-                        store.read(read(10, primary)).scans().get(0));
-                assertTrue(store.read(read(20, point("1001"))).scans().get(0).isEmpty());
-                assertEquals(List.of(new Entry("20ff", 10, "cc")), store.read(read(20, secondary)).scans().get(0));
+                        collect(store, read(10, primary)).scans().get(0));
+                assertTrue(collect(store, read(20, point("1001"))).scans().get(0).isEmpty());
+                assertEquals(List.of(new Entry("20ff", 10, "cc")), collect(store, read(20, secondary)).scans().get(0));
                 for (boolean reverse : List.of(false, true)) for (boolean inclusive : List.of(false, true)) {
                     var scan = new Scan("1010", inclusive, "1080", inclusive, reverse, 0);
                     var expected = !inclusive ? List.of() : reverse
                             ? List.of(new Entry("1080", 20, "dd"), new Entry("1010", 10, "bb"))
                             : List.of(new Entry("1010", 10, "bb"), new Entry("1080", 20, "dd"));
-                    assertEquals(expected, store.read(read(20, scan)).scans().get(0));
+                    assertEquals(expected, collect(store, read(20, scan)).scans().get(0));
                 }
             }
         }
-        try (var reopened = new IndexStore(path)) {
-            assertEquals(List.of(new Entry("1001", 10, "aa")), reopened.read(read(15, point("1001"))).scans().get(0));
+        try (var reopened = TestStores.open(path)) {
+            assertEquals(List.of(new Entry("1001", 10, "aa")), collect(reopened, read(15, point("1001"))).scans().get(0));
         }
     }
 

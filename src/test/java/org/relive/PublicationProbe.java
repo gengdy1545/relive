@@ -19,13 +19,13 @@ import java.util.TreeMap;
 
 /** Finite versioned-KV diagnostic with a caller-side oracle, not a Trace or saturation benchmark. */
 public final class PublicationProbe {
-    private final IndexClient[] clients;
+    private final TestHttpClient[] clients;
     private final MessageDigest identity = MessageDigest.getInstance("SHA-256");
     private final TreeMap<String, TreeMap<Long, String>> expected = new TreeMap<>();
     private long logicalBytes;
 
     private PublicationProbe(String a, String b) throws Exception {
-        clients = new IndexClient[]{new IndexClient(URI.create(a)), new IndexClient(URI.create(b))};
+        clients = new TestHttpClient[]{new TestHttpClient(URI.create(a)), new TestHttpClient(URI.create(b))};
     }
     private static String key(int namespace, int i) { return String.format("%02x%08x", namespace, i); }
     private static String value(int i) { return String.format("%08x", i).repeat(16); }
@@ -55,7 +55,7 @@ public final class PublicationProbe {
         }
         return results;
     }
-    static void check(Protocol.Results actual, long ts, List<List<Protocol.Entry>> expected) {
+    static void check(TestStores.Results actual, long ts, List<List<Protocol.Entry>> expected) {
         if (actual.ts() != ts || !actual.scans().equals(expected)) throw new AssertionError("Incorrect query result at " + ts);
     }
 
@@ -77,18 +77,23 @@ public final class PublicationProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("URL_A URL_B OUTPUT MAINTENANCE_BOOLEAN");
+        if (args.length != 5) throw new IllegalArgumentException("URL_A URL_B OUTPUT MAINTENANCE_BOOLEAN KEYS_PER_NAMESPACE");
+        int keys = Integer.parseInt(args[4]);
+        if (keys != 32 && keys != 512) throw new IllegalArgumentException("Keys per namespace must be 32 or 512");
         var probe = new PublicationProbe(args[0], args[1]);
         Path output = Path.of(args[2]);
         if (Files.exists(output)) throw new IllegalArgumentException("Output already exists");
         boolean maintenance = Boolean.parseBoolean(args[3]);
         var report = new LinkedHashMap<String, Object>();
         long started = System.nanoTime();
-        for (int batch = 0; batch < 16; batch++) {
+        int batchSize = Math.min(32, keys / 2);
+        for (int first = 0; first < keys; first += batchSize) {
             var rows = new ArrayList<Protocol.Mutation>();
-            for (int i = batch * 32; i < batch * 32 + 32; i++) for (int namespace = 1; namespace <= 2; namespace++)
+            for (int i = first; i < first + batchSize; i++) for (int namespace = 1; namespace <= 2; namespace++)
                 rows.add(new Protocol.Mutation(key(namespace, i), 0, value(i)));
-            probe.write(batch & 1, rows);
+            probe.write((first / batchSize) & 1, rows);
+            // Even the small diagnostic must update an existing COS L1, not just a Memtable.
+            if (maintenance && first + batchSize == keys / 2) control(args[0], "/flush", true);
         }
         report.put("load_seconds", (System.nanoTime() - started) / 1e9);
         report.put("load_logical_bytes", probe.logicalBytes);
@@ -106,21 +111,21 @@ public final class PublicationProbe {
             check(probe.clients[1].read(read), ts, List.of(expected));
         }
         long beforeBytes = probe.logicalBytes;
-        long[] writes = new long[512], reads = new long[512];
+        long[] writes = new long[keys], reads = new long[keys];
         started = System.nanoTime();
-        for (int i = 0; i < 512; i++) {
-            int selected = (i * 37) % 512;
-            long ts = 512 - i;
+        for (int i = 0; i < keys; i++) {
+            int selected = (i * 37) % keys;
+            long ts = keys - i;
             var rows = new ArrayList<Protocol.Mutation>();
             for (int namespace = 1; namespace <= 2; namespace++)
-                rows.add(new Protocol.Mutation(key(namespace, selected), ts, i % 37 == 0 ? null : value(i + 512)));
+                rows.add(new Protocol.Mutation(key(namespace, selected), ts, i % 37 == 0 ? null : value(i + keys)));
             long begin = System.nanoTime(); probe.write(i & 1, rows); writes[i] = System.nanoTime() - begin;
-            var query = probe.query(selected, Math.min(511, selected + 3), ts);
+            var query = probe.query(selected, Math.min(keys - 1, selected + 3), ts);
             begin = System.nanoTime(); var result = probe.clients[1 - (i & 1)].read(query); reads[i] = System.nanoTime() - begin;
             check(result, ts, probe.answers(query));
         }
         double seconds = (System.nanoTime() - started) / 1e9;
-        report.put("work_seconds", seconds); report.put("write_batches_per_second", 512 / seconds);
+        report.put("work_seconds", seconds); report.put("write_batches_per_second", keys / seconds);
         report.put("write", latency(writes)); report.put("read", latency(reads));
         report.put("work_logical_bytes", probe.logicalBytes - beforeBytes);
         if (maintenance) {
@@ -129,13 +134,13 @@ public final class PublicationProbe {
             report.put("drain_seconds", (System.nanoTime() - drain) / 1e9);
             report.put("drained_stats", control(args[0], "/stats", false));
         }
-        for (long ts : new long[]{0, 128, 256, 512, Long.MAX_VALUE}) for (int i = 0; i < 512; i += 32) {
+        for (long ts : new long[]{0, keys / 4, keys / 2, keys, Long.MAX_VALUE}) for (int i = 0; i < keys; i += 32) {
             var query = probe.query(i, i + 31, ts);
             check(probe.clients[(i / 32) % 2].read(query), ts, probe.answers(query));
         }
         report.put("input_sha256", HexFormat.of().formatHex(probe.identity.digest()));
-        report.put("correctness", "hand-checked history, 512 immediate reads, complete keysets at five read timestamps passed");
-        report.put("workload", "512 keys in each of two encoded namespaces; 512 out-of-order versioned writes; two publishers");
+        report.put("correctness", "hand-checked history, " + keys + " immediate reads, complete keysets at five read timestamps passed");
+        report.put("workload", keys + " keys in each of two encoded namespaces; " + keys + " out-of-order versioned writes; two publishers");
         Files.writeString(output, Protocol.JSON.toJson(report) + "\n");
     }
 }

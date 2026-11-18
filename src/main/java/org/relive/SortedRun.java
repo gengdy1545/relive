@@ -20,7 +20,7 @@ import static java.nio.file.StandardOpenOption.*;
 
 /** Immutable ordered records in checksummed blocks, with a sparse block directory and a Bloom filter. */
 final class SortedRun implements AutoCloseable {
-    private static final byte[] MAGIC = "RELVKVS\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MAGIC = "RELVTSB\n".getBytes(StandardCharsets.US_ASCII);
     record Row(String key, long ts, String value) implements Comparable<Row> {
         Row { new Protocol.Mutation(key, ts, value); }
         @Override public int compareTo(Row other) {
@@ -31,29 +31,90 @@ final class SortedRun implements AutoCloseable {
     }
 
     @FunctionalInterface interface Rows { Row next() throws IOException; }
-    private static final int BLOCK_BYTES = 16 * 1024, BLOOM_BITS_PER_KEY = 16, BLOOM_PROBES = 11;
-    private final FileChannel channel;
-    // Block directory and Bloom filter, loaded once per open file; the rows stay on disk.
+    interface Input extends AutoCloseable {
+        long size() throws IOException;
+        ByteBuffer read(int length, long offset) throws IOException;
+        @Override void close() throws IOException;
+    }
+    private static final int BLOCK_BYTES = 16 * 1024, BLOOM_BITS_PER_KEY = 32, BLOOM_PROBES = 11;
+    /** Compaction read window; COS range GETs cost ~180 ms each from this host, so 1 MiB capped reads at ~5.6 MB/s. */
+    private static final int SEQUENTIAL_BYTES = 8 << 20;
+    private final Input input;
+    private final BlockCache blocks;
+    private final Object cacheFile = new Object();
+    private final long size;
+    // Block directory and Bloom filter are cached; row blocks are read from their storage on demand.
     private final long[] blockOffsets, firstOrdinals, bloom;
     private final int[] blockLengths;
     private final String[] firstKeys;
     private final long[] firstTimestamps;
     private final long count;
-    // Owners and active readers; the channel closes when the last one releases.
+    private final long minimumTimestamp, maximumTimestamp;
+    // Owners and active readers; the input closes when the last one releases.
     private final java.util.concurrent.atomic.AtomicInteger references = new java.util.concurrent.atomic.AtomicInteger(1);
     final java.util.concurrent.atomic.AtomicLong bytesRead = new java.util.concurrent.atomic.AtomicLong();
 
-    /** The decoded block of one lookup or cursor, so concurrent readers share only immutable state. */
+    /** A cursor retains two blocks because timestamp seeks can revisit the preceding block boundary. */
     private static final class Block {
-        int number = -1;
-        ByteBuffer rows;
-        int[] slots;
+        DecodedBlock current, previous;
+        final boolean sequential;
+        byte[] window;
+        long windowOffset;
+        Block(boolean sequential) { this.sequential = sequential; }
+    }
+    private record DecodedBlock(int number, ByteBuffer rows, int[] slots) {}
+
+    /** Immutable validated bytes only; file tokens cannot alias another open file or retain its input. */
+    static final class BlockCache {
+        private record Key(Object file, int block) {}
+        private final java.util.LinkedHashMap<Key, byte[]> entries = new java.util.LinkedHashMap<>(16, .75f, true);
+        private final long limit;
+        private long charge, hits, misses, evictions;
+
+        BlockCache(long limit) {
+            if (limit < 0 || limit > (64L << 20)) throw new IllegalArgumentException("Block cache charge limit must be 0..64 MiB");
+            this.limit = limit;
+        }
+        synchronized byte[] get(Object file, int block) {
+            byte[] bytes = entries.get(new Key(file, block));
+            if (bytes == null) misses++; else hits++;
+            return bytes;
+        }
+        synchronized void put(Object file, int block, byte[] bytes) {
+            long added = bytes.length + 128L;
+            var key = new Key(file, block);
+            if (added > limit || entries.containsKey(key)) return;
+            while (charge + added > limit) {
+                var oldest = entries.entrySet().iterator();
+                charge -= oldest.next().getValue().length + 128L;
+                oldest.remove();
+                evictions++;
+            }
+            entries.put(key, bytes);
+            charge += added;
+        }
+        synchronized java.util.Map<String, Long> stats() {
+            return java.util.Map.of("limitBytes", limit, "chargeBytes", charge, "entries", (long) entries.size(),
+                    "hits", hits, "misses", misses, "evictions", evictions);
+        }
+        synchronized void clear() { entries.clear(); charge = 0; }
     }
 
     SortedRun(Path path) throws IOException {
-        channel = FileChannel.open(path, READ);
+        this(path, null);
+    }
+
+    SortedRun(Path path, BlockCache blocks) throws IOException { this(new FileInput(path), blocks); }
+
+    SortedRun(Input input) throws IOException {
+        this(input, null);
+    }
+
+    SortedRun(Input input, BlockCache sharedBlocks) throws IOException {
+        this.input = input;
+        this.blocks = sharedBlocks;
         try {
-            long size = channel.size();
+            size = input.size();
             if (size < 32 || !Arrays.equals(read(8, 0).array(), MAGIC)) throw new IOException("Invalid sorted file header");
             ByteBuffer footer = read(24, size - 24);
             long directory = footer.getLong();
@@ -88,17 +149,43 @@ final class SortedRun implements AutoCloseable {
             }
             if (end != directory) throw new IOException("Sorted blocks do not reach the directory");
             count = firstOrdinals[blocks];
+            minimumTimestamp = bytes.getLong();
+            maximumTimestamp = bytes.getLong();
+            if (minimumTimestamp < 0 || maximumTimestamp < minimumTimestamp
+                    || count == 0 && (minimumTimestamp != 0 || maximumTimestamp != 0))
+                throw new IOException("Invalid sorted timestamp bounds");
+            for (long ts : firstTimestamps) if (!mayContainVersion(ts))
+                throw new IOException("Sorted timestamp bounds exclude a block");
             int words = bytes.getInt();
             if (words < 8 || words % 8 != 0 || bytes.remaining() != 8L * words) throw new IOException("Invalid sorted Bloom filter");
             bloom = new long[words];
             bytes.asLongBuffer().get(bloom);
         } catch (IOException | RuntimeException error) {
-            channel.close();
+            try { input.close(); } catch (IOException close) { error.addSuppressed(close); }
             throw error instanceof IOException io ? io : new IOException("Invalid sorted file directory", error);
         }
     }
 
+    private static final class FileInput implements Input {
+        private final FileChannel channel;
+        FileInput(Path path) throws IOException { channel = FileChannel.open(path, READ); }
+        public long size() throws IOException { return channel.size(); }
+        public ByteBuffer read(int length, long offset) throws IOException {
+            ByteBuffer bytes = ByteBuffer.allocate(length);
+            while (bytes.hasRemaining()) {
+                int n = channel.read(bytes, offset + bytes.position());
+                if (n < 0) throw new EOFException("Incomplete sorted file");
+                if (n == 0) throw new IOException("Sorted file read made no progress");
+            }
+            return bytes.flip();
+        }
+        public void close() throws IOException { channel.close(); }
+    }
+
     long count() { return count; }
+
+    /** Bounds cover every stored version, including tombstones; they do not prove source commit coverage. */
+    boolean mayContainVersion(long ts) { return count != 0 && ts >= minimumTimestamp && ts <= maximumTimestamp; }
 
     /** False only when no version of this key is in the file. */
     boolean mayContain(String key) { return mayContain(hash(key)); }
@@ -106,10 +193,18 @@ final class SortedRun implements AutoCloseable {
     /** As {@link #mayContain(String)} with {@link #hash}, so one lookup hashes its key once. */
     boolean mayContain(long hash) {
         int base = block(bloom, hash);
-        long bit = hash, step = Long.rotateLeft(hash, 21) | 1;
-        for (int i = 0; i < BLOOM_PROBES; i++, bit += step)
-            if ((bloom[base + (int) (bit >>> 6 & 7)] & 1L << bit) == 0) return false;
+        for (int i = 0; i < BLOOM_PROBES; i++) {
+            int bit = probe(hash, i);
+            if ((bloom[base + (bit >>> 6)] & 1L << bit) == 0) return false;
+        }
         return true;
+    }
+
+    /** Bit {@code i} of the key's block; independent rehashing, since i*step mod 512 sequences overlap across keys. */
+    private static int probe(long hash, int i) {
+        long h = hash + (i + 1) * 0x9e3779b97f4a7c15L;
+        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL; h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;
+        return (int) ((h ^ h >>> 33) >>> 55);
     }
 
     /** First word of the key's 512-bit block: all of a key's probes share one cache line. */
@@ -123,27 +218,49 @@ final class SortedRun implements AutoCloseable {
     }
 
     private Row row(Block cache, int block, int slot) throws IOException {
-        if (block != cache.number) {
-            ByteBuffer bytes = read(blockLengths[block] + 4, blockOffsets[block]);
-            int length = blockLengths[block];
-            if (crc(bytes.array(), 0, length) != bytes.getInt(length)) throw new IOException("Sorted block checksum failed");
-            int rows = bytes.getInt(length - 4), area = length - 4 - 4 * rows;
-            if (rows != firstOrdinals[block + 1] - firstOrdinals[block] || area < 4L * rows) throw new IOException("Invalid sorted block");
-            int[] slots = new int[rows + 1];
-            for (int i = 0; i < rows; i++) slots[i] = bytes.getInt(area + 4 * i);
-            slots[rows] = area;
-            if (slots[0] != 0) throw new IOException("Invalid sorted row offset");
-            for (int i = 0; i < rows; i++)
-                if (slots[i + 1] - slots[i] < 5 || bytes.getInt(slots[i]) != slots[i + 1] - slots[i] - 4)
-                    throw new IOException("Invalid sorted row offset");
-            Row first = decode(bytes, slots, 0);
-            if (!first.key().equals(firstKeys[block]) || first.ts() != firstTimestamps[block])
-                throw new IOException("Sorted block does not match its directory");
-            cache.number = block;
-            cache.rows = bytes;
-            cache.slots = slots;
+        if (cache.current == null || block != cache.current.number()) {
+            var previous = cache.current;
+            cache.current = cache.previous != null && cache.previous.number() == block ? cache.previous : block(block, cache);
+            cache.previous = previous;
         }
-        return decode(cache.rows, cache.slots, slot);
+        return decode(cache.current.rows(), cache.current.slots(), slot);
+    }
+
+    private DecodedBlock block(int block, Block cache) throws IOException {
+        int length = blockLengths[block];
+        long offset = blockOffsets[block];
+        byte[] shared = cache.sequential || blocks == null ? null : blocks.get(cacheFile, block);
+        ByteBuffer bytes;
+        if (shared != null) bytes = ByteBuffer.wrap(shared);
+        else if (!cache.sequential || length + 4 > SEQUENTIAL_BYTES) bytes = read(length + 4, offset);
+        else {
+            if (cache.window == null || offset < cache.windowOffset
+                    || offset + length + 4 > cache.windowOffset + cache.window.length) {
+                int last = block;
+                while (last + 1 < blockOffsets.length
+                        && blockOffsets[last + 1] + blockLengths[last + 1] + 4 - offset <= SEQUENTIAL_BYTES) last++;
+                int span = Math.toIntExact(blockOffsets[last] + blockLengths[last] + 4 - offset);
+                cache.window = read(span, offset).array();
+                cache.windowOffset = offset;
+            }
+            int at = Math.toIntExact(offset - cache.windowOffset);
+            bytes = ByteBuffer.wrap(Arrays.copyOfRange(cache.window, at, at + length + 4));
+        }
+        if (crc(bytes.array(), 0, length) != bytes.getInt(length)) throw new IOException("Sorted block checksum failed");
+        int rows = bytes.getInt(length - 4), area = length - 4 - 4 * rows;
+        if (rows != firstOrdinals[block + 1] - firstOrdinals[block] || area < 4L * rows) throw new IOException("Invalid sorted block");
+        int[] slots = new int[rows + 1];
+        for (int i = 0; i < rows; i++) slots[i] = bytes.getInt(area + 4 * i);
+        slots[rows] = area;
+        if (slots[0] != 0) throw new IOException("Invalid sorted row offset");
+        for (int i = 0; i < rows; i++)
+            if (slots[i + 1] - slots[i] < 5 || bytes.getInt(slots[i]) != slots[i + 1] - slots[i] - 4)
+                throw new IOException("Invalid sorted row offset");
+        Row first = decode(bytes, slots, 0);
+        if (!first.key().equals(firstKeys[block]) || first.ts() != firstTimestamps[block])
+            throw new IOException("Sorted block does not match its directory");
+        if (shared == null && !cache.sequential && blocks != null) blocks.put(cacheFile, block, bytes.array());
+        return new DecodedBlock(block, bytes, slots);
     }
 
     private static Row decode(ByteBuffer rows, int[] slots, int slot) throws IOException {
@@ -186,7 +303,7 @@ final class SortedRun implements AutoCloseable {
 
     Rows rows(String lower, boolean lowerInclusive, String upper, boolean upperInclusive,
               boolean descending) throws IOException {
-        var cache = new Block();
+        var cache = new Block(false);
         long begin = seek(cache, lower, lowerInclusive ? Long.MAX_VALUE : 0, lower != null && !lowerInclusive);
         long end = seek(cache, upper, upperInclusive ? 0 : Long.MAX_VALUE, upper == null || upperInclusive);
         return cursor(cache, begin, end, descending);
@@ -194,7 +311,8 @@ final class SortedRun implements AutoCloseable {
 
     /** One candidate per logical key, including tombstones; seek over both newer and older history. */
     Rows visible(Protocol.Scan scan, long ts) throws IOException {
-        var cache = new Block();
+        if (ts < minimumTimestamp) return () -> null;
+        var cache = new Block(false);
         long begin = seek(cache, scan.lower(), scan.lowerInclusive() ? Long.MAX_VALUE : 0,
                 scan.lower() != null && !scan.lowerInclusive());
         long end = seek(cache, scan.upper(), scan.upperInclusive() ? 0 : Long.MAX_VALUE,
@@ -215,7 +333,14 @@ final class SortedRun implements AutoCloseable {
         };
     }
 
-    Rows all() { return cursor(new Block(), 0, count, false); }
+    Rows all() { return cursor(new Block(true), 0, count, false); }
+
+    /** Sequential compaction cursor over whole keys in [lower, upper); a null bound is open. */
+    Rows range(String lower, String upper) throws IOException {
+        var seeking = new Block(false);
+        return cursor(new Block(true), seek(seeking, lower, Long.MAX_VALUE, false),
+                seek(seeking, upper, Long.MAX_VALUE, upper == null), false);
+    }
 
     private Rows cursor(Block cache, long begin, long end, boolean descending) {
         return new Rows() {
@@ -261,7 +386,7 @@ final class SortedRun implements AutoCloseable {
     }
 
     /**
-     * Writes rows in blocks; {@code keys} bounds the distinct keys and sizes the Bloom filter. With a
+     * Writes rows in blocks; {@code keys} is a count estimate for sizing the Bloom filter. With a
      * positive {@code splitBytes}, the file ends at the first new key after that size; the rest stays in {@code rows}.
      */
     static Layout.Run write(Path path, Peeking rows, long keys, int level, long splitBytes) throws IOException {
@@ -272,8 +397,9 @@ final class SortedRun implements AutoCloseable {
         var entries = new DataOutputStream(directory);
         entries.writeInt(0); // block count, patched below
         int blocks = 0;
+        long minimumTimestamp = Long.MAX_VALUE, maximumTimestamp = 0;
         try (var channel = FileChannel.open(path, CREATE_NEW, WRITE);
-             var output = new DataOutputStream(new BufferedOutputStream(Channels.newOutputStream(channel)))) {
+             var output = new DataOutputStream(new BufferedOutputStream(Channels.newOutputStream(channel), 1 << 20))) {
             output.write(MAGIC);
             long offset = 8;
             var block = new java.io.ByteArrayOutputStream();
@@ -305,6 +431,8 @@ final class SortedRun implements AutoCloseable {
                 }
                 if (row == null) break;
                 if (previous != null && previous.compareTo(row) >= 0) throw new IOException("Unordered or duplicate sorted row");
+                minimumTimestamp = Math.min(minimumTimestamp, row.ts());
+                maximumTimestamp = Math.max(maximumTimestamp, row.ts());
                 if (lower == null) lower = row.key();
                 upper = row.key();
                 byte[] payload = Protocol.JSON.toJson(row).getBytes(StandardCharsets.UTF_8);
@@ -317,6 +445,8 @@ final class SortedRun implements AutoCloseable {
                 blockOutput.write(payload);
                 previous = row;
             }
+            entries.writeLong(lower == null ? 0 : minimumTimestamp);
+            entries.writeLong(maximumTimestamp);
             entries.writeInt(bloom.length);
             for (long word : bloom) entries.writeLong(word);
             byte[] all = directory.toByteArray();
@@ -334,8 +464,10 @@ final class SortedRun implements AutoCloseable {
 
     private static void add(long[] bloom, long hash) {
         int base = block(bloom, hash);
-        long bit = hash, step = Long.rotateLeft(hash, 21) | 1;
-        for (int i = 0; i < BLOOM_PROBES; i++, bit += step) bloom[base + (int) (bit >>> 6 & 7)] |= 1L << bit;
+        for (int i = 0; i < BLOOM_PROBES; i++) {
+            int bit = probe(hash, i);
+            bloom[base + (bit >>> 6)] |= 1L << bit;
+        }
     }
 
     /** FNV-1a with a murmur3 finalizer; persisted in files, so it must not depend on String.hashCode. */
@@ -361,13 +493,18 @@ final class SortedRun implements AutoCloseable {
     }
 
     private ByteBuffer read(int length, long offset) throws IOException {
-        ByteBuffer bytes = ByteBuffer.allocate(length);
-        while (bytes.hasRemaining()) {
-            int n = channel.read(bytes, offset + bytes.position());
-            if (n < 0) throw new EOFException("Incomplete sorted file");
-            bytesRead.addAndGet(n);
+        if (length < 0 || offset < 0 || offset > size - length)
+            throw new IOException("Sorted read outside file bounds");
+        ByteBuffer bytes = input.read(length, offset);
+        if (bytes == null) throw new IOException("Missing sorted read response");
+        bytesRead.addAndGet(bytes.remaining());
+        if (bytes.remaining() != length) throw new EOFException("Incorrect sorted read length");
+        if (!bytes.hasArray() || bytes.arrayOffset() != 0 || bytes.position() != 0 || bytes.array().length != length) {
+            byte[] copy = new byte[length];
+            bytes.get(copy);
+            return ByteBuffer.wrap(copy);
         }
-        return bytes.flip();
+        return bytes.order(java.nio.ByteOrder.BIG_ENDIAN);
     }
 
     private static int crc(byte[] bytes, int offset, int length) {
@@ -393,6 +530,6 @@ final class SortedRun implements AutoCloseable {
 
     /** Releases one owner or reader reference. */
     @Override public void close() throws IOException {
-        if (references.decrementAndGet() == 0) channel.close();
+        if (references.decrementAndGet() == 0) input.close();
     }
 }

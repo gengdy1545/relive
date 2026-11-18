@@ -1,8 +1,9 @@
 # Index service design contract
 
 Relive provides a serverless ordered KV index for real-time lakehouses. The
-implemented local subset is specified by the [local protocol](local-protocol.md).
-This contract does not establish compatibility with SIBench's gRPC interface.
+implemented subset is specified by the [protocol](local-protocol.md).
+SIBench owns the gRPC binding and its acceptance checks. Relive owns the HTTP
+contract, durable storage and engine acceptance.
 
 ## Responsibility and input boundary
 
@@ -37,9 +38,17 @@ write batch is not a transaction spanning several calls, tables or data files.
 ## Compute lifecycle and durable state
 
 The target is replaceable compute with no unique authoritative state in a
-compute instance. Acknowledged storage writes must survive losing the accepting
-instance; another participant must recover from shared durable information.
-Local memory, open files and caches may accelerate reads but must be rebuildable.
+compute instance and no requirement for users to manage fixed index servers or
+perform routine maintenance. Within an explicitly verified storage and failure
+model, pausing, terminating or replacing compute during an operation must preserve
+acknowledged writes, visibility rules and published storage structures. Service
+and maintenance must resume automatically once compute and storage are available;
+resource allocation must follow foreground demand and maintenance backlog.
+Acknowledged storage writes must survive losing the accepting instance; another
+participant must recover from shared durable information.
+Memory, open handles and caches may accelerate reads but must be rebuildable.
+The implementation keeps journal/metadata/L0 state on CFS/EFS and L1 objects
+on COS/S3, with no production local-disk fallback or disk object cache.
 Actual storage publication primitives, durability and fencing must be verified
 on the selected deployment. Shared filesystems and object APIs are not
 interchangeable merely because both store bytes.
@@ -47,8 +56,9 @@ interchangeable merely because both store bytes.
 Multiple independent participants may write. Coordination must prevent lost
 writes and unsafe maintenance publication, including when instances pause or
 are replaced. This does not require Relive to coordinate lakehouse transactions.
-The current prototype uses a shared OS file lock; a scalable remote protocol
-and serverless maintenance scheduler have not been selected.
+The current implementation uses shared NFSv4 file locks; deployment failure
+and fencing behavior still require verification. A serverless maintenance
+scheduler has not been selected.
 
 ## Write acknowledgment and reads
 
@@ -59,9 +69,11 @@ Read timestamps are chosen by the caller; there is no automatic current source
 snapshot, source watermark or completeness claim based on the largest timestamp.
 
 Storage catch-up, persistence and cross-instance visibility are separate costs.
-The local implementation forces the shared journal before acknowledgment and
-catches readers up before selecting their view. Production lakehouse and remote
-storage acknowledgment boundaries remain integration work.
+The implementation forces the CFS/EFS journal and atomically publishes its durable
+byte boundary before acknowledgment, and catches
+readers up before selecting their view. COS/S3 persistence follows compaction,
+not each write ACK. The actual provider's durability and visibility boundaries,
+and production lakehouse integration, still require acceptance.
 
 ## Maintenance and retained history
 
@@ -69,8 +81,10 @@ Flush and compaction must preserve every retained version and tombstone, publish
 complete file inventories and protect active readers. Key bounds and Bloom
 filters may prune only when they cannot exclude a valid result. Maintenance
 requires bounded execution and backlog behavior suitable for the compute
-lifecycle; an invocation's background threads alone are not a serverless
-maintenance protocol.
+lifecycle. Instances rediscover durable backlog on startup and periodically
+while idle; an invocation's background threads alone do not provide compute
+availability or automatic scaling. Those deployment responsibilities remain
+unimplemented pending platform selection.
 
 Version GC, journal reclamation and physical file deletion need explicit
 retention/protection rules. RowID/Locator resolution and lakehouse file rewrites
@@ -79,11 +93,14 @@ historical data retrieval.
 
 ## Validation boundary
 
-Small tests and the bounded POC validate the local KV implementation, including
+Small tests use filesystem and object-service substitutes to validate KV logic, including
 out-of-order versions, historical point/range results, deletion/reinsertion,
 multiple writers, post-ACK visibility, maintenance and process replacement.
-They do not certify real Pixels transaction visibility, EFS/COS/S3 semantics,
+The configured cloud POC is a separate workflow. Unit tests do not certify real
+Pixels transaction visibility, CFS/EFS/COS/S3 semantics,
 serverless deployment, complete Trace replay or capacity/performance at scale.
+The [build and test instructions](../README.md#tests-and-bounded-poc) include
+the local checks and separately bounded deployment probes.
 
 Production acceptance needs explicit inputs, resource budgets, duration and stop
 conditions. Measure durable write latency, source-to-query availability, lookup

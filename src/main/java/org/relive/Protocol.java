@@ -63,7 +63,6 @@ public final class Protocol {
         }
     }
     public record Entry(String key, long ts, String value) {}
-    public record Results(long ts, List<List<Entry>> scans) {}
     public record Error(String message) {}
 
     /** Reject missing/obsolete fields and numeric coercion before Gson constructs request records. */

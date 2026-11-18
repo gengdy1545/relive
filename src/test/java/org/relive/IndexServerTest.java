@@ -70,10 +70,57 @@ public class IndexServerTest {
         } finally { pool.shutdownNow(); }
     }
 
-    private static int claim(IndexClient client, CountDownLatch gate, String value) throws Exception {
+    private static int claim(TestHttpClient client, CountDownLatch gate, String value) throws Exception {
         gate.await();
         try { client.write(write(put("01", 10, value))); return 200; }
-        catch (IndexClient.Rejected rejected) { return rejected.status(); }
+        catch (TestHttpClient.Rejected rejected) { return rejected.status(); }
+    }
+
+    @Test(timeout = 60000) public void observersDoNotQueueBehindBlockedWrites() throws Exception {
+        var path = temporary.newFolder("shared").toPath();
+        try (var service = start(path);
+             var file = java.nio.channels.FileChannel.open(path.resolve("publish.lock"), java.nio.file.StandardOpenOption.WRITE)) {
+            var http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+            var writes = new java.util.ArrayList<java.util.concurrent.CompletableFuture<HttpResponse<String>>>();
+            try (var held = file.lock()) {
+                // Eight writes wait on the shared lock: four occupy every data worker, four are queued.
+                for (int i = 0; i < 8; i++) writes.add(http.sendAsync(HttpRequest.newBuilder(URI.create(service.address + "/write"))
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"rows\":[{\"key\":\"0" + i + "\",\"ts\":10,\"value\":\"aa\"}]}")).build(),
+                        HttpResponse.BodyHandlers.ofString()));
+                Thread.sleep(1000);
+                long started = System.nanoTime();
+                var describe = http.send(HttpRequest.newBuilder(URI.create(service.address + "/describe"))
+                        .timeout(Duration.ofSeconds(4)).GET().build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, describe.statusCode());
+                assertTrue("describe waited behind writes", System.nanoTime() - started < TimeUnit.SECONDS.toNanos(1));
+            }
+            for (var write : writes) assertTrue(List.of(200, 503).contains(write.get(30, TimeUnit.SECONDS).statusCode()));
+        }
+    }
+
+    @Test(timeout = 60000) public void readsDoNotQueueBehindWritesAwaitingCommit() throws Exception {
+        var path = temporary.newFolder("shared").toPath();
+        try (var service = start(path);
+             var file = java.nio.channels.FileChannel.open(path.resolve("publish.lock"), java.nio.file.StandardOpenOption.WRITE)) {
+            var http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+            java.util.function.Function<String, HttpRequest> post = body -> HttpRequest.newBuilder(URI.create(service.address + "/write"))
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            assertEquals(200, http.send(post.apply("{\"rows\":[{\"key\":\"01\",\"ts\":10,\"value\":\"aa\"}]}"), HttpResponse.BodyHandlers.ofString()).statusCode());
+            var writes = new java.util.ArrayList<java.util.concurrent.CompletableFuture<HttpResponse<String>>>();
+            try (var held = file.lock()) {
+                for (int i = 0; i < 256; i++) writes.add(http.sendAsync(post.apply("{\"rows\":[{\"key\":\"" + String.format("%04x", i + 2) + "\",\"ts\":10,\"value\":\"aa\"}]}"), HttpResponse.BodyHandlers.ofString()));
+                Thread.sleep(1000);
+                long started = System.nanoTime();
+                assertEquals(List.of(new Entry("01", 10, "aa")), service.client.read(read(20, point("01"))).scans().get(0));
+                assertTrue("read queued behind writes", System.nanoTime() - started < TimeUnit.SECONDS.toNanos(2));
+            }
+            for (var write : writes) {
+                var response = write.get(30, TimeUnit.SECONDS);
+                assertEquals(response.body(), 200, response.statusCode());
+            }
+            var conflict = http.send(post.apply("{\"rows\":[{\"key\":\"01\",\"ts\":10,\"value\":\"bb\"}]}"), HttpResponse.BodyHandlers.ofString());
+            assertEquals(conflict.body(), 409, conflict.statusCode());
+        }
     }
 
     @Test(timeout = 30000) public void malformedAndObsoleteRequestsNeverWriteAnything() throws Exception {
@@ -94,7 +141,7 @@ public class IndexServerTest {
                 assertEquals(response.body(), 400, response.statusCode());
                 assertTrue(service.client.read(read(10, all())).scans().get(0).isEmpty());
             }
-            for (String path : List.of("/commit", "/stage", "/publish", "/head")) {
+            for (String path : List.of("/commit", "/stage", "/publish", "/head", "/read")) {
                 var response = http.send(HttpRequest.newBuilder(URI.create(service.address + path))
                         .POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
                 assertEquals(404, response.statusCode());
@@ -105,16 +152,16 @@ public class IndexServerTest {
     }
 
     @Test(timeout = 60000) public void streamingReturnsMoreThanTenThousandRowsAndEightMiB() throws Exception {
-        try (var server = new IndexServer(temporary.newFolder().toPath(), 0)) {
-            var client = new IndexClient(URI.create(server.address()));
+        try (var server = TestStores.server(temporary.newFolder().toPath(), 0)) {
+            var client = new TestHttpClient(URI.create(server.address()));
             for (int batch = 0; batch < 2; batch++) {
                 var rows = new java.util.ArrayList<Mutation>();
                 for (int i = batch * 6000; i < (batch + 1) * 6000; i++) rows.add(put(String.format("%08x", i), 0, "aa".repeat(400)));
                 client.write(new Write(rows));
             }
-            assertEquals(400, assertThrows(IndexClient.Rejected.class, () -> client.read(read(0, all()))).status());
             var body = post(server.address(), "/stream", read(0, all()));
             assertTrue(body.length() > Protocol.MAX_BYTES);
+            assertTrue(body.endsWith("\n"));
             var lines = body.lines().toList(); assertEquals(12002, lines.size());
             for (int i = 0; i < 12000; i++) {
                 var frame = com.google.gson.JsonParser.parseString(lines.get(i + 1)).getAsJsonObject();
@@ -125,6 +172,19 @@ public class IndexServerTest {
             assertTrue(done.get("done").getAsBoolean()); assertEquals(12000, done.getAsJsonArray("counts").get(0).getAsLong());
             assertEquals(1, client.read(read(0, point("00000001"))).scans().get(0).size());
         }
+    }
+
+    @Test public void probeReaderRequiresCompleteOrderedFramesAndExactCounts() throws Exception {
+        var request = read(10, all(), all());
+        String header = "{\"ts\":10,\"scans\":2}\n";
+        String first = "{\"scan\":0,\"entry\":{\"key\":\"01\",\"ts\":0,\"value\":\"\"}}\n";
+        String second = first.replace("\"scan\":0", "\"scan\":1");
+        String end = "{\"done\":true,\"counts\":[1,1]}\n";
+        var row = new Entry("01", 0, "");
+        assertEquals(List.of(List.of(row), List.of(row)), TestHttpClient.collect(request, header + first + second + end).scans());
+        for (String suffix : List.of(first + second, second + first + end, first + end, first + second + end.stripTrailing(),
+                first + second + end + first, first + second + end.replace("[1,1]", "[1,\"1\"]")))
+            assertThrows(IOException.class, () -> TestHttpClient.collect(request, header + suffix));
     }
 
     private static void maintenance(String address, String path) throws Exception {
@@ -145,7 +205,7 @@ public class IndexServerTest {
         Path output = temporary.newFile().toPath();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx256m", "-cp", classpath, IndexServer.class.getName(), directory.toString(), "0")
+                "-Xmx256m", "-cp", classpath, TestServer.class.getName(), directory.toString(), TestStores.endpoint())
                 .redirectErrorStream(true).redirectOutput(output.toFile()).start();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (process.isAlive() && System.nanoTime() < deadline) {
@@ -162,11 +222,11 @@ public class IndexServerTest {
     private static final class Running implements AutoCloseable {
         final Process process;
         final String address;
-        final IndexClient client;
+        final TestHttpClient client;
         Running(Process process, String address) {
             this.process = process;
             this.address = address;
-            client = new IndexClient(URI.create(address));
+            client = new TestHttpClient(URI.create(address));
         }
         @Override public void close() throws Exception {
             process.destroy();

@@ -4,17 +4,18 @@ import org.relive.Protocol.Write;
 import org.relive.Protocol.Entry;
 import org.relive.Protocol.Ack;
 import org.relive.Protocol.Read;
-import org.relive.Protocol.Results;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -43,41 +44,68 @@ import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 
-/** Local shared-disk ordered KV prototype; every process can append versioned writes. */
+/** Ordered KV with a shared NFS journal and level zero, and immutable object-storage level one. */
 public final class IndexStore implements AutoCloseable {
-    private static final byte[] MAGIC = "RELVKV\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MAGIC = "RELVJE\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final int SEAL = 0x57524954, LAYOUT_SEAL = 0x4c41594f;
     private static final long LOCK_TIMEOUT_NANOS = 5_000_000_000L;
-    private static final Map<Path, ReentrantLock> LOCAL_LOCKS = new ConcurrentHashMap<>();
-    private final ReentrantLock localLock;
+    private static final Map<Path, PublicationLock> LOCAL_LOCKS = new ConcurrentHashMap<>();
+    private final PublicationLock localLock;
+    /**
+     * Guards this handle's in-memory view (memory, frozen, layout, position). Every publication-lock holder also
+     * holds it, except the writer during its journal I/O; readers whose observed journal length is already replayed
+     * take only this lock.
+     */
+    private final ReentrantLock state = new ReentrantLock();
+    /** During the writer's journal I/O, the end of its own unacknowledged frames; otherwise zero. Guarded by state. */
+    private long appending;
     private final FileChannel lockFile;
     private final FileChannel journal;
+    private final Metadata metadata;
     private final Path directory;
-    // Level-1 files; the only files compaction rewrites, so this directory may be mounted on cheaper storage.
-    private final Path levelOne;
+    private final ObjectStorage levelOne;
     private final long memoryLimit;
+    private final SortedRun.BlockCache blockCache;
+    private final java.util.concurrent.atomic.AtomicLong readArrivals = new java.util.concurrent.atomic.AtomicLong();
+    private final ReentrantLock journalObservation = new ReentrantLock(true);
+    private long observedReads, observedLength;
+    // Local admission counters only; never source versions or persisted positions.
+    private long refreshedReads;
     // Frozen maps are immutable; reads copy only visible in-memory candidates under the publication lock.
     private NavigableMap<SortedRun.Row, SortedRun.Row> memory = new TreeMap<>();
     // Open immutable files with their block directories and Bloom filters, keyed by file name.
     // shortcut: one descriptor per live file, unbounded; add an LRU before inventories near the fd limit.
     private final Map<String, SortedRun> open = new ConcurrentHashMap<>();
     // Guarded by the publication lock.
-    private long memoryCharge, logicalBytes;
+    private long memoryCharge, logicalBytes, supersededCompactionReadBytes, supersededCompactionWriteBytes;
     // Full Memtables waiting for the background flusher, oldest first; replaced, never mutated.
     private volatile List<Frozen> frozen = List.of();
     private final Object frozenChanged = new Object();
     private volatile long stallNanos;
     private Layout layout = Layout.empty();
     private long position = MAGIC.length;
-    private volatile boolean closed, failed;
+    private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
     private final ConcurrentLinkedQueue<Pending> queue = new ConcurrentLinkedQueue<>();
     private final ExecutorService writer = daemon("relive-writer"), flusher = daemon("relive-flusher");
     /** Writes wait for the flusher once this many full Memtables are queued. */
     private static final int MAX_FROZEN = 2;
     /** Level-0 file counts that allow, and that force, a merge into level 1. */
     private static final int MIN_LEVEL_ZERO = 4, MAX_LEVEL_ZERO = 8;
-    private final ExecutorService compactor = daemon("relive-compactor");
+    private final java.util.concurrent.ScheduledExecutorService compactor = Executors.newSingleThreadScheduledExecutor(task -> {
+        var thread = new Thread(task, "relive-compactor");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** Key ranges merged concurrently per compaction; one serial merge waits on COS range reads. */
+    static final int SUBCOMPACTIONS = 4;
+    private final ExecutorService subcompactors = Executors.newFixedThreadPool(SUBCOMPACTIONS, task -> {
+        var thread = new Thread(task, "relive-subcompactor");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final java.util.concurrent.atomic.AtomicBoolean compacting = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile boolean flushing;
     /** Target length of a level-1 file; package-visible so tests can force splits. */
     long levelOneBytes = 256L << 20;
 
@@ -92,9 +120,9 @@ public final class IndexStore implements AutoCloseable {
     /** A full Memtable covering journal bytes [start, end), with counters at its end. */
     private record Frozen(NavigableMap<SortedRun.Row, SortedRun.Row> rows,
                           long start, long end, long logicalBytes, long charge) {}
-    private record Pending(Write write, byte[] payload, CompletableFuture<Ack> result) {
+    private record Pending(Write write, int bytes, CompletableFuture<Ack> result) {
         Pending(Write write) {
-            this(write, Protocol.JSON.toJson(write).getBytes(StandardCharsets.UTF_8), new CompletableFuture<>());
+            this(write, Protocol.JSON.toJson(write).getBytes(StandardCharsets.UTF_8).length, new CompletableFuture<>());
         }
     }
 
@@ -104,60 +132,101 @@ public final class IndexStore implements AutoCloseable {
         return bytes;
     }
     /** One group's frames are written with one call; larger queues become several groups. */
-    private static final int GROUP_BYTES = 64 << 20;
+    // Rows are conflict-checked under the lock; Bloom false positives read CFS/COS blocks, so the hold grows with rows.
+    private static final int GROUP_BYTES = 8 << 20;
     public static final class Conflict extends IllegalArgumentException {
         public Conflict(String message) { super(message); }
     }
 
-    public IndexStore(Path directory) throws IOException {
-        this(directory, Long.getLong("relive.memtable.bytes", 4L * 1024 * 1024));
+    public IndexStore(StorageConfig config) throws IOException {
+        this(config.cfsDirectory(), Long.getLong("relive.memtable.bytes", 4L * 1024 * 1024), storage(config));
     }
 
-    public IndexStore(Path directory, long memoryLimit) throws IOException {
-        if (memoryLimit < 1024 || memoryLimit > 256L * 1024 * 1024)
-            throw new IllegalArgumentException("Memtable charge limit must be 1 KiB..256 MiB");
+    private static ObjectStorage storage(StorageConfig config) throws IOException {
+        config.validateCfs();
+        return new ObjectStorage(config);
+    }
+
+    IndexStore(Path directory, long memoryLimit, ObjectStorage levelOne) throws IOException {
         this.memoryLimit = memoryLimit;
-        Path path = directory.toAbsolutePath();
+        this.levelOne = Objects.requireNonNull(levelOne);
+        Path path = directory.toAbsolutePath().normalize();
         this.directory = path;
-        levelOne = path.resolve("level1");
-        for (Path created : List.of(path, levelOne)) {
+        FileChannel opened = null, openedLock = null;
+        Metadata openedMetadata = null;
+        PublicationLock processLock = null;
+        try {
+            blockCache = new SortedRun.BlockCache(Long.parseLong(System.getProperty(
+                    "relive.block.cache.bytes", Long.toString(8L << 20))));
+            if (memoryLimit < 1024 || memoryLimit > 256L * 1024 * 1024)
+                throw new IllegalArgumentException("Memtable charge limit must be 1 KiB..256 MiB");
             try {
-                Files.createDirectory(created);
+                Files.createDirectory(path);
             } catch (FileAlreadyExistsException exists) {
-                if (!Files.isDirectory(created)) throw exists;
+                if (!Files.isDirectory(path)) throw exists;
             }
-            forceDirectory(created.getParent());
-        }
-        localLock = LOCAL_LOCKS.computeIfAbsent(path.toRealPath(), key -> new ReentrantLock());
-        lockFile = FileChannel.open(path.resolve("publish.lock"), CREATE, WRITE);
-        FileChannel opened = null;
-        try (Guard ignored = lock()) {
-            opened = FileChannel.open(path.resolve("journal"), CREATE, READ, WRITE);
-            journal = opened;
-            if (journal.size() == 0) {
-                writeFully(ByteBuffer.wrap(MAGIC), 0);
-                journal.force(true);
+            forceDirectory(path.getParent());
+            localLock = processLock = LOCAL_LOCKS.computeIfAbsent(path.toRealPath(), key -> new PublicationLock());
+            lockFile = openedLock = FileChannel.open(path.resolve("publish.lock"), CREATE, WRITE);
+            metadata = openedMetadata = new Metadata(path);
+            try (Guard ignored = lock()) {
+                bindStorage();
+                if (!Files.exists(path.resolve("journal.end"))) {
+                    if (Files.exists(path.resolve("journal")) || Files.exists(path.resolve("layout")))
+                        throw new IOException("Existing state has no journal end; use a fresh state directory and object prefix");
+                    metadata.saveJournalEnd(MAGIC.length);
+                }
+                long end = metadata.journalEnd();
+                journal = opened = end == MAGIC.length
+                        ? FileChannel.open(path.resolve("journal"), CREATE, READ, WRITE)
+                        : FileChannel.open(path.resolve("journal"), READ, WRITE);
+                if (end == MAGIC.length && journal.size() < MAGIC.length) {
+                    writeFully(ByteBuffer.wrap(MAGIC), 0);
+                    journal.force(true);
+                }
+                metadata.force();
+                if (!Arrays.equals(readFully(MAGIC.length, 0).array(), MAGIC))
+                    throw new IOException("Invalid Relive journal header");
+                refresh(true);
+                maybeCompact();
             }
-            forceDirectory(path);
-            if (!Arrays.equals(readFully(MAGIC.length, 0).array(), MAGIC))
-                throw new IOException("Invalid Relive journal header");
-            refresh(true);
+            compactor.scheduleWithFixedDelay(this::resumeMaintenance, 5, 5, TimeUnit.SECONDS);
         } catch (IOException | RuntimeException error) {
             writer.shutdownNow();
             flusher.shutdownNow();
             compactor.shutdownNow();
-            localLock.lock();
+            subcompactors.shutdownNow();
+            if (processLock != null) processLock.lock();
             try {
-                if (opened != null) opened.close();
-                lockFile.close();
+                for (var resource : new AutoCloseable[]{opened, openedLock, openedMetadata, levelOne}) {
+                    if (resource != null) try { resource.close(); } catch (Exception close) { error.addSuppressed(close); }
+                }
             } finally {
-                localLock.unlock();
+                if (processLock != null) processLock.unlock();
             }
             throw error;
         }
     }
 
-    public Ack write(Write write) throws IOException { return result(writeAsync(write)); }
+    /** A shared directory must never silently reopen against a different object namespace. */
+    private void bindStorage() throws IOException {
+        Path binding = directory.resolve("storage");
+        if (Files.exists(binding)) {
+            if (Files.size(binding) > 16384 || !Files.readString(binding).equals(levelOne.identity()))
+                throw new IOException("Object storage does not match this CFS directory");
+            return;
+        }
+        if (Files.exists(directory.resolve("journal")) || Files.exists(directory.resolve("layout")))
+            throw new IOException("Existing state has no cloud storage identity; use a fresh CFS directory and object prefix");
+        Path temporary = directory.resolve(UUID.randomUUID() + ".storage");
+        try (var channel = FileChannel.open(temporary, java.nio.file.StandardOpenOption.CREATE_NEW, WRITE)) {
+            ByteBuffer bytes = StandardCharsets.UTF_8.encode(levelOne.identity());
+            while (bytes.hasRemaining()) channel.write(bytes);
+            channel.force(true);
+        }
+        Files.move(temporary, binding, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        metadata.force();
+    }
 
     /** Acknowledges only after the shared journal is forced and every row is queryable. */
     public CompletableFuture<Ack> writeAsync(Write write) {
@@ -168,22 +237,9 @@ public final class IndexStore implements AutoCloseable {
             writer.execute(this::drain);
         } catch (RejectedExecutionException stopped) {
             queue.remove(pending);
-            pending.result().completeExceptionally(new IOException("Store is closed or failed; reopen after diagnosis"));
+            pending.result().completeExceptionally(unavailable());
         }
         return pending.result();
-    }
-
-    private static Ack result(CompletableFuture<Ack> pending) throws IOException {
-        try {
-            return pending.get();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted waiting for a write; its outcome is unknown", interrupted);
-        } catch (ExecutionException failure) {
-            if (failure.getCause() instanceof IOException io) throw io;
-            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
-            throw new IOException(failure.getCause());
-        }
     }
 
     /** Writes everything queued so far as one group: one journal write and one fsync. */
@@ -192,25 +248,27 @@ public final class IndexStore implements AutoCloseable {
         long started = System.nanoTime();
         synchronized (frozenChanged) {
             try {
-                while (frozen.size() >= MAX_FROZEN && !failed && !closed) frozenChanged.wait(100);
+                while (frozen.size() >= MAX_FROZEN && failure.get() == null && !closed) frozenChanged.wait(100);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
         stallNanos += System.nanoTime() - started;
         var batch = new ArrayList<Pending>();
-        long bytes = 0;
-        // This thread is the only consumer, so the peeked write is the one polled.
-        for (Pending next; (next = queue.peek()) != null && (batch.isEmpty() || bytes + next.payload().length <= GROUP_BYTES); ) {
-            batch.add(queue.poll());
-            bytes += next.payload().length;
-        }
-        if (batch.isEmpty()) return;
+        var first = queue.poll();
+        if (first == null) return;
+        batch.add(first);
         try (Guard ignored = lock()) {
             refresh();
+            long bytes = first.bytes();
+            // Include arrivals during lock/refresh wait without delaying for future requests.
+            for (Pending next; (next = queue.peek()) != null && bytes + next.bytes() <= GROUP_BYTES; ) {
+                batch.add(queue.poll());
+                bytes += next.bytes();
+            }
             append(batch);
         } catch (Throwable error) {
-            if (!(error instanceof RuntimeException)) failed = true;
+            if (!(error instanceof RuntimeException)) fail(error);
             for (var pending : batch) pending.result().completeExceptionally(error);
         }
         if (!queue.isEmpty()) writer.execute(this::drain);
@@ -222,7 +280,7 @@ public final class IndexStore implements AutoCloseable {
         var grouped = new TreeMap<SortedRun.Row, SortedRun.Row>();
         var frames = new java.io.ByteArrayOutputStream();
         for (var pending : batch) {
-            if (pending.payload().length > Protocol.MAX_BYTES) {
+            if (pending.bytes() > Protocol.MAX_BYTES) {
                 pending.result().completeExceptionally(new IllegalArgumentException("Write exceeds 8 MiB"));
                 continue;
             }
@@ -254,8 +312,17 @@ public final class IndexStore implements AutoCloseable {
         }
         if (!writes.isEmpty()) {
             byte[] bytes = frames.toByteArray();
-            writeFully(ByteBuffer.wrap(bytes), position);
-            journal.force(true);
+            // Holding the shared file lock, only this group can extend the journal; readers may proceed meanwhile.
+            appending = position + bytes.length;
+            state.unlock();
+            try {
+                writeFully(ByteBuffer.wrap(bytes), position);
+                journal.force(true);
+                metadata.saveJournalEnd(position + bytes.length);
+            } finally {
+                state.lock();
+                appending = 0;
+            }
             for (var write : writes) apply(write);
             position += bytes.length;
         }
@@ -277,7 +344,7 @@ public final class IndexStore implements AutoCloseable {
         var scan = new Protocol.Scan(key.key(), true, key.key(), true, false, 1);
         for (var descriptor : layout.runs()) if (descriptor.overlaps(scan)) {
             var run = open(descriptor);
-            if (!run.mayContain(key.key())) continue;
+            if (!run.mayContainVersion(key.ts()) || !run.mayContain(key.key())) continue;
             found = run.visible(scan, key.ts()).next();
             if (found != null && found.ts() == key.ts()) return found;
         }
@@ -289,30 +356,21 @@ public final class IndexStore implements AutoCloseable {
         void entry(int scan, Entry entry);
     }
 
-    public Results read(Read request) throws IOException {
-        var lists = new ArrayList<List<Entry>>();
-        long[] bytes = {4096};
-        stream(request, new ReadSink() {
-            public void begin(long ts, int count) {
-                for (int i = 0; i < count; i++) lists.add(new ArrayList<>());
-            }
-            public void entry(int scan, Entry entry) {
-                bytes[0] += entry.key().length() + entry.value().length() + 128;
-                if (bytes[0] > Protocol.MAX_BYTES)
-                    throw new IllegalArgumentException("Read result exceeds 8 MiB; use streaming reads");
-                lists.get(scan).add(entry);
-            }
-        });
-        return new Results(request.ts(), lists.stream().map(List::copyOf).toList());
-    }
-
     public void stream(Read request, ReadSink sink) throws IOException {
         if (request == null) throw new IllegalArgumentException("Missing read");
+        long arrival = readArrivals.updateAndGet(Math::incrementExact);
+        long observed = observeJournal(arrival);
         var runs = new ArrayList<SortedRun>();
+        var unopened = new ArrayList<Layout.Run>();
         var snapshots = new ArrayList<List<SortedRun.Row>>();
         try {
-            try (Guard ignored = lock()) {
-                refresh();
+            try (Guard guard = readLock(arrival, observed)) {
+                if (guard.publication && arrival > refreshedReads) {
+                    // Later arrivals must inspect the journal again, even while this refresh is running.
+                    long admitted = readArrivals.get();
+                    refresh();
+                    refreshedReads = admitted;
+                }
                 for (var scan : request.scans()) {
                     var rows = new ArrayList<SortedRun.Row>();
                     snapshot(memory, scan, request.ts(), rows);
@@ -321,15 +379,27 @@ public final class IndexStore implements AutoCloseable {
                     snapshots.add(rows);
                 }
                 for (var descriptor : layout.runs()) {
-                    boolean needed = request.scans().stream().anyMatch(descriptor::overlaps);
-                    if (needed && request.scans().stream().allMatch(IndexStore::point)) {
-                        needed = false;
-                        for (var scan : request.scans()) if (descriptor.overlaps(scan) && open(descriptor).mayContain(scan.lower())) {
-                            needed = true;
-                            break;
-                        }
+                    if (!request.scans().stream().anyMatch(descriptor::overlaps)) continue;
+                    var run = open.get(descriptor.name());
+                    if (run == null) unopened.add(descriptor);
+                    else {
+                        if (!run.retain()) throw new IOException("Sorted file closed during selection");
+                        runs.add(run);
                     }
-                    if (needed) runs.add(pin(descriptor));
+                }
+            }
+            // Published inputs remain retained, including snapshot files not yet opened here.
+            for (var descriptor : unopened) {
+                var run = openRun(descriptor);
+                runs.add(run);
+                // Cache admission is optional; it must not wait behind another publication.
+                if (localLock.tryLock()) {
+                    try {
+                        if (!closed && layout.runs().contains(descriptor) && !open.containsKey(descriptor.name())) {
+                            if (!run.retain()) throw new IOException("New sorted file is closed");
+                            open.put(descriptor.name(), run);
+                        }
+                    } finally { localLock.unlock(); }
                 }
             }
             sink.begin(request.ts(), request.scans().size());
@@ -338,9 +408,23 @@ public final class IndexStore implements AutoCloseable {
                 scan(request.scans().get(i), request.ts(), snapshots.get(i), runs, entry -> sink.entry(number, entry));
             }
         } catch (IOException error) {
-            failed = true;
+            fail(error);
             throw error;
         } finally { SortedRun.closeAll(runs); }
+    }
+
+    /** Only reads already admitted when GETATTR starts may share its result, never later arrivals. */
+    private long observeJournal(long arrival) throws IOException {
+        journalObservation.lock();
+        try {
+            if (arrival > observedReads) {
+                long admitted = readArrivals.get();
+                long length = journal.size();
+                observedLength = length;
+                observedReads = admitted;
+            }
+            return observedLength;
+        } finally { journalObservation.unlock(); }
     }
 
     /** Capture at most one visible candidate per key from this Memtable, skipping the rest of its history. */
@@ -389,7 +473,7 @@ public final class IndexStore implements AutoCloseable {
     private SortedRun open(Layout.Run descriptor) throws IOException {
         var run = open.get(descriptor.name());
         if (run == null) {
-            var opened = new SortedRun(file(descriptor));
+            var opened = openRun(descriptor);
             run = open.putIfAbsent(descriptor.name(), opened);
             if (run != null) opened.close();
             else run = opened;
@@ -397,22 +481,15 @@ public final class IndexStore implements AutoCloseable {
         return run;
     }
 
-    /** The shared open file, retained for one reader; release it with {@code close}. */
-    private SortedRun pin(Layout.Run descriptor) throws IOException {
-        var run = open(descriptor);
-        if (!run.retain()) throw new IOException("Sorted file closed during selection");
-        return run;
-    }
-
-    /** Level-0 files stay with the journal; level-1 files are only created, read and deleted, never renamed. */
-    private Path file(Layout.Run descriptor) {
-        return (descriptor.level() == 0 ? directory : levelOne).resolve(descriptor.name());
+    private SortedRun openRun(Layout.Run descriptor) throws IOException {
+        return descriptor.level() == 0 ? new SortedRun(directory.resolve(descriptor.name()), blockCache)
+                : new SortedRun(levelOne.open(descriptor.name(), descriptor.bytes()), blockCache);
     }
 
     private List<SortedRun> openRuns(List<Layout.Run> descriptors) throws IOException {
         List<SortedRun> result = new ArrayList<>();
         try {
-            for (var descriptor : descriptors) result.add(new SortedRun(file(descriptor)));
+            for (var descriptor : descriptors) result.add(openRun(descriptor));
             return result;
         } catch (IOException error) {
             try { SortedRun.closeAll(result); } catch (IOException close) { error.addSuppressed(close); }
@@ -445,29 +522,44 @@ public final class IndexStore implements AutoCloseable {
                     channel.force(true);
                 }
                 Files.move(temporary, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                Layout.force(directory);
+                metadata.force();
             }
             return new Protocol.BindingInfo(stored.binding(), stored.identity(), directory.toString());
-        } catch (IOException error) { failed = true; throw error; }
+        } catch (IOException error) { fail(error); throw error; }
     }
+
+    String storageLocation() { return directory + "\n" + levelOne.identity(); }
 
     public record Stats(long logicalMutationBytes, long walBytes, long flushBytes,
                         long compactionReadBytes, long compactionWriteBytes, long memoryCharge,
                         long memoryLimit, int runCount,
-                        int frozenMemtables, long writeStallMillis) {}
+                        int frozenMemtables, long writeStallMillis, ObjectStorage.Io objectStorage,
+                        int levelZeroRuns, long levelZeroBytes, long levelOneBytes,
+                        long compactionEligibleBytes, boolean backgroundFlushing, boolean backgroundCompacting,
+                        Map<String, Long> blockCache,
+                        long supersededCompactionReadBytes, long supersededCompactionWriteBytes) {}
 
     public Stats stats() throws IOException {
         try (Guard ignored = lock()) {
             refresh();
             return statistics();
-        } catch (IOException error) { failed = true; throw error; }
+        } catch (IOException error) { fail(error); throw error; }
     }
 
     private Stats statistics() throws IOException {
         long charge = memoryCharge + frozen.stream().mapToLong(Frozen::charge).sum();
+        int zeroRuns = 0;
+        long zeroBytes = 0, oneBytes = 0;
+        for (var run : layout.runs()) {
+            if (run.level() == 0) { zeroRuns++; zeroBytes += run.bytes(); }
+            else oneBytes += run.bytes();
+        }
         return new Stats(logicalBytes, journal.size() - MAGIC.length, layout.flushBytes(),
                 layout.compactionReadBytes(), layout.compactionWriteBytes(), charge, memoryLimit,
-                layout.runs().size(), frozen.size(), stallNanos / 1_000_000);
+                layout.runs().size(), frozen.size(), stallNanos / 1_000_000, levelOne.io(),
+                zeroRuns, zeroBytes, oneBytes, pick().stream().mapToLong(Layout.Run::bytes).sum(),
+                flushing, compacting.get(), blockCache.stats(),
+                supersededCompactionReadBytes, supersededCompactionWriteBytes);
     }
 
     public Stats flush() throws IOException {
@@ -475,7 +567,7 @@ public final class IndexStore implements AutoCloseable {
             refresh(true);
             flushMemory();
             return statistics();
-        } catch (IOException error) { failed = true; throw error; }
+        } catch (IOException error) { fail(error); throw error; }
     }
 
     /** Under the lock: freezes the Memtable and flushes every frozen one in order, without the flusher. */
@@ -505,7 +597,7 @@ public final class IndexStore implements AutoCloseable {
         var rows = full.rows().values().iterator();
         long count = full.rows().size();
         var descriptor = SortedRun.write(directory.resolve(name), () -> rows.hasNext() ? rows.next() : null, count, 0);
-        Layout.force(directory);
+        metadata.force();
         return descriptor;
     }
 
@@ -514,7 +606,7 @@ public final class IndexStore implements AutoCloseable {
         if (frozen.isEmpty() || frozen.get(0) != full || layout.position() != full.start()) {
             // A flush by this or another handle already covers these journal bytes.
             Files.delete(directory.resolve(name));
-            Layout.force(directory);
+            metadata.force();
             return;
         }
         long written = Files.size(directory.resolve(name));
@@ -529,28 +621,34 @@ public final class IndexStore implements AutoCloseable {
 
     /** Background: writes the oldest frozen Memtable outside the lock, then installs it under the lock. */
     private void flushFrozen() {
+        flushing = true;
         try {
-            while (!closed && !failed && !frozen.isEmpty()) {
+            while (!closed && failure.get() == null && !frozen.isEmpty()) {
                 var oldest = frozen.get(0);
                 String name = UUID.randomUUID() + ".sst";
                 var descriptor = write(oldest, name);
-                try (Guard ignored = lock()) {
-                    refresh(true);
+                // Open the new L0 file (directory, Bloom) before the lock; writers' conflict checks need it next.
+                var warmed = openRun(descriptor);
+                try (Guard ignored = maintenanceLock()) {
+                    refreshMetadata();
                     install(oldest, name, descriptor);
+                    if (layout.runs().contains(descriptor) && open.putIfAbsent(name, warmed) == null) warmed = null;
+                } finally {
+                    if (warmed != null) warmed.close();
                 }
                 synchronized (frozenChanged) { frozenChanged.notifyAll(); }
             }
         } catch (IOException | RuntimeException error) {
-            failed = true;
+            fail(error);
             synchronized (frozenChanged) { frozenChanged.notifyAll(); }
-        }
+        } finally { flushing = false; }
     }
 
     /** Merges every sorted file into level 1. */
     public Stats compact() throws IOException {
         try {
             return compact(true);
-        } catch (IOException error) { failed = true; throw error; }
+        } catch (IOException error) { fail(error); throw error; }
     }
 
     /**
@@ -571,20 +669,32 @@ public final class IndexStore implements AutoCloseable {
 
     /** Under the lock: starts one background compaction if the policy has work and none is running. */
     private void maybeCompact() {
-        if (!pick().isEmpty() && compacting.compareAndSet(false, true)) compactor.execute(() -> {
+        if (!closed && failure.get() == null && !pick().isEmpty() && compacting.compareAndSet(false, true)) compactor.execute(() -> {
             try {
-                do compact(false); while (!closed && !failed && !pickNow().isEmpty());
+                do compact(false); while (!closed && failure.get() == null && !pickNow().isEmpty());
             } catch (IOException | RuntimeException error) {
-                failed = true;
+                fail(error);
             } finally {
                 compacting.set(false);
             }
         });
     }
 
-    private List<Layout.Run> pickNow() throws IOException {
+    /** Durable work must be rediscovered even if its publisher died before waking a worker. */
+    private void resumeMaintenance() {
+        if (closed || failure.get() != null) return;
         try (Guard ignored = lock()) {
-            refresh(true);
+            long end = refreshMetadata();
+            if (frozen.size() < MAX_FROZEN) replay(end, true);
+            maybeCompact();
+        } catch (IOException | RuntimeException error) {
+            fail(error);
+        }
+    }
+
+    private List<Layout.Run> pickNow() throws IOException {
+        try (Guard ignored = maintenanceLock()) {
+            refreshMetadata();
             return pick();
         }
     }
@@ -596,61 +706,118 @@ public final class IndexStore implements AutoCloseable {
     private Stats compact(boolean all) throws IOException {
         final List<Layout.Run> selected;
         final List<SortedRun> inputs;
-        try (Guard ignored = lock()) {
-            refresh(true);
+        try (Guard ignored = all ? lock() : maintenanceLock()) {
+            if (all) refresh(true); else refreshMetadata();
             selected = all ? layout.runs() : pick();
             if (all ? selected.size() < 2 : selected.isEmpty()) return statistics();
         }
-        // Opening reads every input's directory and filter, so it happens outside the lock; an input that
-        // is already gone was replaced by another compaction, which this one would lose to anyway.
-        try {
-            inputs = openRuns(selected);
-        } catch (NoSuchFileException replaced) {
-            return stats();
-        }
+        // Retired published files remain available to readers selected by other NFS clients.
+        inputs = openRuns(selected);
         var outputs = new ArrayList<Layout.Run>();
         long output = 0, read;
         try {
-            var sources = new ArrayList<SortedRun.Rows>();
-            for (var input : inputs) sources.add(input.all());
             long rows = inputs.stream().mapToLong(SortedRun::count).sum();
             long bytes = selected.stream().mapToLong(Layout.Run::bytes).sum();
-            // Each output's Bloom filter is sized for the rows that fit in one split file.
+            // Estimate each output's Bloom size from the average input row length.
             long keys = Math.min(rows, levelOneBytes / Math.max(1, bytes / Math.max(1, rows)) + 1);
-            var merged = new SortedRun.Peeking(SortedRun.merge(sources, false));
-            while (merged.peek() != null) {
-                var descriptor = SortedRun.write(levelOne.resolve(UUID.randomUUID() + ".sst"), merged, keys, 1, levelOneBytes);
-                outputs.add(descriptor);
-                output += descriptor.bytes();
-            }
+            outputs.addAll(mergeRanges(selected, inputs, keys));
+            for (var descriptor : outputs) output += descriptor.bytes();
             read = inputs.stream().mapToLong(input -> input.bytesRead.get()).sum();
         } catch (IOException | RuntimeException error) {
-            for (var descriptor : outputs) Files.deleteIfExists(file(descriptor));
+            try { SortedRun.closeAll(inputs); } catch (IOException close) { error.addSuppressed(close); }
             throw error;
-        } finally { SortedRun.closeAll(inputs); }
-        final List<Layout.Run> obsolete;
+        }
+        SortedRun.closeAll(inputs);
+        // Open outputs (HEAD, directory, Bloom) before the lock; writers' conflict checks need them right after publication.
+        var warmed = new ArrayList<>(openRuns(outputs));
+        final boolean accepted;
         final Stats stats;
-        try (Guard ignored = lock()) {
-            refresh(true);
-            boolean accepted = layout.runs().containsAll(selected);
+        try (Guard ignored = all ? lock() : maintenanceLock()) {
+            if (all) refresh(true); else refreshMetadata();
+            accepted = layout.runs().containsAll(selected);
             var runs = new ArrayList<>(layout.runs());
             if (accepted) {
                 runs.removeAll(selected);
                 runs.addAll(outputs);
+                var replacement = new Layout(layout.generation() + 1, layout.position(), layout.logicalBytes(), layout.flushBytes(), layout.compactionReadBytes() + read,
+                        layout.compactionWriteBytes() + output, runs);
+                publish(replacement);
+                for (int i = 0; i < outputs.size(); i++)
+                    if (open.putIfAbsent(outputs.get(i).name(), warmed.get(i)) == null) warmed.set(i, null);
+            } else {
+                // Losing work is instance telemetry; publishing it would block foreground operations again.
+                supersededCompactionReadBytes += read;
+                supersededCompactionWriteBytes += output;
             }
-            Layout.force(levelOne);
-            var replacement = new Layout(layout.generation() + 1, layout.position(), layout.logicalBytes(), layout.flushBytes(), layout.compactionReadBytes() + read,
-                    layout.compactionWriteBytes() + output, runs);
-            publish(replacement);
-            obsolete = accepted ? selected : outputs;
             stats = statistics();
+        } finally {
+            SortedRun.closeAll(warmed.stream().filter(Objects::nonNull).toList());
         }
-        // The published layout no longer names these files, so unlinking them needs no lock; readers
-        // that pinned one keep its open descriptor until their scan ends.
-        for (var old : obsolete) Files.delete(file(old));
-        Layout.force(directory);
-        Layout.force(levelOne);
+        // shortcut: retain published files until all instances stop; online GC needs cross-host reader protection.
+        if (!accepted) for (var unused : outputs) levelOne.delete(unused.name());
         return stats;
+    }
+
+    /**
+     * Splits the merge at the selected level-1 files' lower bounds. Each range holds whole keys and at most
+     * one level-1 input, so outputs stay disjoint and keep every version. Returns outputs in key order.
+     */
+    private List<Layout.Run> mergeRanges(List<Layout.Run> selected, List<SortedRun> inputs, long keys) throws IOException {
+        var levelOneInputs = new ArrayList<Integer>();
+        for (int i = 0; i < selected.size(); i++) if (selected.get(i).level() == 1) levelOneInputs.add(i);
+        levelOneInputs.sort(Comparator.comparing(i -> selected.get(i).bounds().lower()));
+        var failed = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var tasks = new ArrayList<java.util.concurrent.Future<List<Layout.Run>>>();
+        int ranges = Math.max(1, levelOneInputs.size());
+        for (int range = 0; range < ranges; range++) {
+            String lower = range == 0 ? null : selected.get(levelOneInputs.get(range)).bounds().lower();
+            String upper = range + 1 < ranges ? selected.get(levelOneInputs.get(range + 1)).bounds().lower() : null;
+            int own = levelOneInputs.isEmpty() ? -1 : levelOneInputs.get(range);
+            tasks.add(subcompactors.submit(() -> {
+                try {
+                    var sources = new ArrayList<SortedRun.Rows>();
+                    for (int i = 0; i < inputs.size(); i++)
+                        if (selected.get(i).level() == 0) sources.add(inputs.get(i).range(lower, upper));
+                        else if (i == own) sources.add(inputs.get(i).all());
+                    var merged = new SortedRun.Peeking(SortedRun.merge(sources, false));
+                    var written = new ArrayList<Layout.Run>();
+                    while (merged.peek() != null) {
+                        if (failed.get() != null || closed) throw new IOException("Compaction stopped");
+                        written.add(writeLevelOne(merged, keys));
+                    }
+                    return written;
+                } catch (Throwable error) {
+                    failed.compareAndSet(null, error);
+                    throw error;
+                }
+            }));
+        }
+        var result = new ArrayList<Layout.Run>();
+        for (var task : tasks) {
+            try {
+                result.addAll(task.get());
+            } catch (ExecutionException ignored) {
+                // The first failure is recorded in failed; later ranges may only report "stopped".
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                failed.compareAndSet(null, interrupted);
+                break;
+            }
+        }
+        Throwable error = failed.get();
+        if (error instanceof IOException io) throw io;
+        if (error instanceof RuntimeException runtime) throw runtime;
+        if (error != null) throw new IOException("Compaction failed", error);
+        return result;
+    }
+
+    private Layout.Run writeLevelOne(SortedRun.Peeking rows, long keys) throws IOException {
+        Path staging = directory.resolve(UUID.randomUUID() + ".sst");
+        var descriptor = SortedRun.write(staging, rows, keys, 1, levelOneBytes);
+        levelOne.upload(descriptor.name(), staging);
+        Files.delete(staging);
+        metadata.force();
+        return descriptor;
     }
 
     private void refresh() throws IOException { refresh(false); }
@@ -662,10 +829,27 @@ public final class IndexStore implements AutoCloseable {
      */
     private void refresh(boolean reload) throws IOException {
         if (!reload && journal.size() == position) return;
-        Layout current = Layout.load(directory);
+        replay(refreshMetadata(), false);
+    }
+
+    /** Publication needs the current inventory, not a replay that could flush more data under the lock. */
+    private long refreshMetadata() throws IOException {
+        long end = metadata.journalEnd();
+        long length = journal.size();
+        if (length < end || end < position) throw new IOException("Published journal bytes are missing; refusing recovery");
+        Layout current = metadata.layout();
         if (current.generation() < layout.generation() || current.position() < layout.position())
             throw new IOException("Layout moved backwards");
+        if (current.position() > end) throw new IOException("Layout is ahead of the published journal");
+        // A predecessor may have stopped after rename but before syncing the directory.
+        metadata.force();
+        if (length > end) {
+            // Only the unpublished suffix can belong to an interrupted writer. Never repair acknowledged bytes.
+            journal.truncate(end);
+            journal.force(true);
+        }
         if (current.position() != layout.position()) {
+            refreshedReads = 0; // A metadata-only refresh can drop a previously replayed journal tail.
             memory = new TreeMap<>();
             memoryCharge = 0;
             frozen = List.of(); // another handle's flush covers or will replay these bytes
@@ -673,21 +857,28 @@ public final class IndexStore implements AutoCloseable {
             logicalBytes = current.logicalBytes();
         }
         setLayout(current);
-        long end = journal.size();
         if (end < position) throw new IOException("Journal shrank; refusing stale cached state");
-        if (end > position) journal.force(true);
+        return end;
+    }
+
+    private void replay(long end, boolean background) throws IOException {
+        if (end == position) return;
+        journal.force(true);
+        // Batch NFS reads while the publication lock pins the tail; the store owns this channel.
+        var input = new DataInputStream(new BufferedInputStream(Channels.newInputStream(journal.position(position)),
+                (int) Math.min(64 * 1024, end - position)));
         while (position < end) {
             if (end - position < 4) throw new EOFException("Incomplete journal frame; retained for diagnosis");
-            int length = readFully(4, position).getInt();
-            if (length < 1 || length > Protocol.MAX_BYTES) throw new IOException("Invalid journal frame length");
-            long frameSize = 4L + length + 32 + 4;
+            int payloadLength = input.readInt();
+            if (payloadLength < 1 || payloadLength > Protocol.MAX_BYTES) throw new IOException("Invalid journal frame length");
+            long frameSize = 4L + payloadLength + 32 + 4;
             if (end - position < frameSize)
                 throw new EOFException("Incomplete journal frame; retained for diagnosis");
-            ByteBuffer body = readFully(length + 32 + 4, position + 4);
-            byte[] payload = new byte[length];
+            byte[] payload = new byte[payloadLength];
             byte[] checksum = new byte[32];
-            body.get(payload).get(checksum);
-            int seal = body.getInt();
+            input.readFully(payload);
+            input.readFully(checksum);
+            int seal = input.readInt();
             if (seal != SEAL && seal != LAYOUT_SEAL || !MessageDigest.isEqual(checksum, digest(payload)))
                 throw new IOException("Journal integrity check failed");
             if (seal == LAYOUT_SEAL) {
@@ -703,7 +894,14 @@ public final class IndexStore implements AutoCloseable {
             catch (RuntimeException invalid) { throw new IOException("Invalid journal write", invalid); }
             apply(write);
             position += frameSize;
-            if (memoryCharge >= memoryLimit) flushMemory();
+            if (memoryCharge >= memoryLimit) {
+                if (background) {
+                    freeze();
+                    flusher.execute(this::flushFrozen);
+                    return;
+                }
+                flushMemory();
+            }
         }
     }
 
@@ -728,21 +926,73 @@ public final class IndexStore implements AutoCloseable {
         logicalBytes += logicalBytes(write);
     }
 
+    private void fail(Throwable error) {
+        if (error instanceof LockUnavailable) return;
+        if (failure.compareAndSet(null, error)) {
+            System.err.println("Relive storage failed at " + directory + ":");
+            error.printStackTrace(System.err);
+        }
+    }
+
+    private IOException unavailable() {
+        return new IOException("Store is closed or failed; reopen after diagnosis", failure.get());
+    }
+
+    /** No shared state has been accessed when lock acquisition times out or is interrupted. */
+    private static final class LockUnavailable extends IOException {
+        LockUnavailable(String message) { super(message); }
+        LockUnavailable(String message, InterruptedException cause) { super(message, cause); }
+    }
+
+    private static final class PublicationLock extends ReentrantLock {
+        PublicationLock() { super(true); }
+        volatile long operationStarted;
+        String ownerSnapshot() {
+            Thread owner = getOwner();
+            if (owner == null) return "released before sampling";
+            long started = operationStarted;
+            var stack = Arrays.stream(owner.getStackTrace())
+                    .filter(frame -> frame.getClassName().startsWith("org.relive."))
+                    .limit(12).toList();
+            String duration = started > 0 && owner == getOwner() && started == operationStarted
+                    ? Long.toString((System.nanoTime() - started) / 1_000_000) : "unknown";
+            return owner.getName() + " " + owner.getState() + " operation_hold_ms=" + duration + " " + stack;
+        }
+    }
+
+    /** Wait for this publication opportunity without repeating file writes or object uploads. */
+    private Guard maintenanceLock() throws IOException {
+        while (true) {
+            try { return lock(); }
+            catch (LockUnavailable busy) {
+                if (Thread.currentThread().isInterrupted() || closed) throw busy;
+            }
+        }
+    }
+
     private Guard lock() throws IOException {
-        if (closed || failed) throw new IOException("Store is closed or failed; reopen after diagnosis");
+        return lock(0);
+    }
+
+    private Guard lock(long readArrival) throws IOException {
+        if (closed || failure.get() != null) throw unavailable();
         long deadline = System.nanoTime() + LOCK_TIMEOUT_NANOS;
         try {
             if (!localLock.tryLock(LOCK_TIMEOUT_NANOS, TimeUnit.NANOSECONDS))
-                throw new IOException("Publication lock timed out after 5 seconds");
+                throw new LockUnavailable("Publication lock timed out after 5 seconds; local owner snapshot: "
+                        + localLock.ownerSnapshot());
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IOException("Interrupted waiting for local publication lock", interrupted);
+            throw new LockUnavailable("Interrupted waiting for local publication lock", interrupted);
         }
         try {
+            localLock.operationStarted = System.nanoTime();
             // A holder of the lock may have failed or closed this handle while we waited.
-            if (closed || failed) throw new IOException("Store is closed or failed; reopen after diagnosis");
+            if (closed || failure.get() != null) throw unavailable();
+            if (readArrival > 0 && readArrival <= refreshedReads) return new Guard(null, true);
             return acquireFileLock(deadline);
         } catch (IOException | RuntimeException error) {
+            localLock.operationStarted = 0;
             localLock.unlock();
             throw error;
         }
@@ -752,28 +1002,57 @@ public final class IndexStore implements AutoCloseable {
         while (true) {
             try {
                 FileLock acquired = lockFile.tryLock();
-                if (acquired != null) return new Guard(acquired);
+                if (acquired != null) return new Guard(acquired, true);
             } catch (OverlappingFileLockException busyInThisJvm) {
                 // Another store handle in this JVM holds the same OS lock.
             }
-            if (System.nanoTime() >= deadline) throw new IOException("Publication lock timed out after 5 seconds");
+            if (System.nanoTime() >= deadline)
+                throw new LockUnavailable("Publication lock timed out after 5 seconds; shared file lock unavailable");
             try {
                 Thread.sleep(2);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IOException("Interrupted waiting for publication lock", interrupted);
+                throw new LockUnavailable("Interrupted waiting for publication lock", interrupted);
             }
         }
     }
 
+    /**
+     * State only when the observed journal length is within what this handle has replayed, or within its writer's
+     * own in-flight frames: then every acknowledged write the read must see is already in memory or published files.
+     */
+    private Guard readLock(long arrival, long observed) throws IOException {
+        if (closed || failure.get() != null) throw unavailable();
+        try {
+            if (!state.tryLock(LOCK_TIMEOUT_NANOS, TimeUnit.NANOSECONDS))
+                throw new LockUnavailable("Read state lock timed out after 5 seconds");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new LockUnavailable("Interrupted waiting for read state", interrupted);
+        }
+        if (!closed && failure.get() == null && observed <= Math.max(position, appending)) return new Guard(null, false);
+        state.unlock();
+        return lock(arrival);
+    }
+
     private final class Guard implements AutoCloseable {
         private final FileLock fileLock;
-        Guard(FileLock fileLock) { this.fileLock = fileLock; }
+        final boolean publication;
+        /** A publication guard also takes the state lock; a read-only guard holds just the state lock. */
+        Guard(FileLock fileLock, boolean publication) {
+            this.fileLock = fileLock;
+            this.publication = publication;
+            if (publication) state.lock();
+        }
         @Override public void close() throws IOException {
             try {
-                fileLock.release();
+                if (fileLock != null) fileLock.release();
             } finally {
-                localLock.unlock();
+                state.unlock();
+                if (publication) {
+                    localLock.operationStarted = 0;
+                    localLock.unlock();
+                }
             }
         }
     }
@@ -793,12 +1072,13 @@ public final class IndexStore implements AutoCloseable {
 
     /** Saves a replacement layout, then appends a marker so other handles notice it from the journal length alone. */
     private void publish(Layout replacement) throws IOException {
-        replacement.save(directory);
+        metadata.saveLayout(replacement);
         byte[] payload = Long.toString(replacement.generation()).getBytes(StandardCharsets.US_ASCII);
         byte[] marker = frame(payload, digest(payload), LAYOUT_SEAL);
         long at = journal.size();
         writeFully(ByteBuffer.wrap(marker), at);
         journal.force(true);
+        metadata.saveJournalEnd(at + marker.length);
         // This handle already installed the replacement; skip its marker on the next refresh.
         if (position == at) position = at + marker.length;
         setLayout(replacement);
@@ -826,7 +1106,7 @@ public final class IndexStore implements AutoCloseable {
     public void close() throws IOException {
         closed = true;
         synchronized (frozenChanged) { frozenChanged.notifyAll(); }
-        for (var executor : List.of(writer, flusher, compactor)) {
+        for (var executor : List.of(writer, flusher, compactor, subcompactors)) {
             executor.shutdown();
             try {
                 if (!executor.awaitTermination(LOCK_TIMEOUT_NANOS, TimeUnit.NANOSECONDS)) executor.shutdownNow();
@@ -838,13 +1118,20 @@ public final class IndexStore implements AutoCloseable {
             pending.result().completeExceptionally(new IOException("Store is closed; write outcome is unknown"));
         // Closing another descriptor can release this JVM's POSIX locks on the same file.
         localLock.lock();
+        state.lock();
         try {
             try {
                 journal.close();
             } finally {
-                try { SortedRun.closeAll(List.copyOf(open.values())); } finally { lockFile.close(); }
+                try { metadata.close(); }
+                finally {
+                    try { SortedRun.closeAll(List.copyOf(open.values())); }
+                    finally { try { lockFile.close(); } finally { levelOne.close(); } }
+                }
             }
         } finally {
+            blockCache.clear();
+            state.unlock();
             localLock.unlock();
         }
     }

@@ -1,19 +1,6 @@
 package org.relive;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
-import java.util.UUID;
-
-import static java.nio.file.StandardCopyOption.*;
-import static java.nio.file.StandardOpenOption.*;
 
 /** A physical journal checkpoint and sorted-file inventory, independent of caller timestamps. */
 record Layout(long generation, long position, long logicalBytes,
@@ -55,48 +42,5 @@ record Layout(long generation, long position, long logicalBytes,
         boolean before(Run other) { return bounds.upper().compareTo(other.bounds.lower()) < 0; }
         boolean disjoint(Run other) { return before(other) || other.before(this); }
     }
-    record Envelope(String body, String sha256) {}
     static Layout empty() { return new Layout(0, 8, 0, 0, 0, 0, List.of()); }
-
-    static Layout load(Path directory) throws IOException {
-        Path path = directory.resolve("layout");
-        if (!Files.exists(path)) return empty();
-        if (Files.size(path) > Protocol.MAX_BYTES) throw new IOException("Layout exceeds 8 MiB; compact runs");
-        try {
-            var envelope = Protocol.JSON.fromJson(Files.readString(path), Envelope.class);
-            if (envelope == null || envelope.body() == null || !hash(envelope.body()).equals(envelope.sha256()))
-                throw new IOException("Layout checksum failed");
-            Layout result = Protocol.JSON.fromJson(envelope.body(), Layout.class);
-            if (result == null) throw new IOException("Missing layout");
-            return result;
-        } catch (RuntimeException invalid) {
-            throw new IOException("Invalid layout", invalid);
-        }
-    }
-
-    void save(Path directory) throws IOException {
-        String body = Protocol.JSON.toJson(this);
-        byte[] bytes = Protocol.JSON.toJson(new Envelope(body, hash(body))).getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > Protocol.MAX_BYTES) throw new IOException("Layout exceeds 8 MiB; compact runs");
-        Path temporary = directory.resolve(UUID.randomUUID() + ".layout");
-        try (var channel = FileChannel.open(temporary, CREATE_NEW, WRITE)) {
-            ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) channel.write(buffer);
-            channel.force(true);
-        }
-        Files.move(temporary, directory.resolve("layout"), ATOMIC_MOVE, REPLACE_EXISTING);
-        force(directory);
-    }
-
-    static void force(Path path) throws IOException {
-        try (var channel = FileChannel.open(path, READ)) { channel.force(true); }
-    }
-
-    static String hash(String text) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
-        }
-    }
 }
