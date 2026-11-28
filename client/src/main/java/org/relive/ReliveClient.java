@@ -1,0 +1,729 @@
+package org.relive;
+
+import org.relive.MetaStore.IndexCatalog;
+import org.relive.MetaStore.Shard;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
+/**
+ * Embedded versioned index client. Writes append to this client's own segment per shard; reads combine
+ * every segment and SST of a layout that was read after the query began.
+ */
+public final class ReliveClient implements AutoCloseable {
+    /** Receives one read's entries in scan order. */
+    public interface ReadSink {
+        void begin(long ts, int scans);
+        void entry(int scan, Protocol.Entry entry);
+    }
+
+    /** One write gave different values for a version, or another input holds the index. */
+    public static final class Conflict extends IllegalArgumentException {
+        public Conflict(String message) { super(message); }
+    }
+
+    private static final long CLOSE_TIMEOUT_MILLIS = 30_000;
+    private static final Executor IO = IoExecutor.POOL;
+
+    private final ReliveClientConfig config;
+    private final MetaStore metadata;
+    private final Path directory;
+    private final UUID storageId;
+    /** Clients with equal locations read the same metadata and share layouts. */
+    private final Object layoutLocation;
+    private final String owner;
+    /** This host's boot and the device of the mount superblock holding the index's files; null when unknown. */
+    private final String mount;
+    private final ObjectStore objects;
+    private final ReadCache cache;
+    private final ExecutorService background = java.util.concurrent.Executors.newCachedThreadPool(work -> {
+        var thread = new Thread(work, "relive-rotation");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ConcurrentHashMap<Shard, LayoutReader> layouts = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Shard, ShardWriter> writers = new ConcurrentHashMap<>();
+    private final ClientMetrics metrics = new ClientMetrics();
+    private volatile boolean closed;
+
+    /**
+     * Cumulative counters of this client. {@code timings} maps a step to a histogram of count, failed, bytes,
+     * microseconds and 32 power-of-two microsecond buckets: encode, writer_wait (for the segment's lock),
+     * append_write, append_fsync, rotation (spare wait and publication of a rotation), spare_wait, and prepare
+     * with its parts prepare_create and prepare_register. {@code reads} counts, summed over scans, the files of each
+     * kind ({@code active}, {@code sealed}, {@code level0}, {@code level1}) in a query's layout ({@code layout_*}) and
+     * those its descriptors leave as candidates ({@code candidate_*}); SSTs excluded by a point scan's Bloom filter
+     * ({@code bloom_negative_*}) and SSTs whose blocks a scan searches ({@code searched_*}); and opens, read requests
+     * and bytes read of segment files, level-0 SST files and level-1 objects. A file read through the process cache
+     * counts toward the client that opened it.
+     */
+    public record Stats(long databaseRequests, long publications, long publicationRetries, long queries,
+                        long writes, long writtenRows, long appendedBytes, long preparedSegments, long preparationFailures,
+                        long rotations, long rotationFailures, long spareWaitsInFlight, long spareWaitsAfterFailure,
+                        long sealedSegments, long sealFailures, long metadataNanos, long segmentReadNanos,
+                        long queryNanos, long runOpens, Map<String, Long> reads, Map<String, long[]> timings,
+                        Map<String, long[]> fineTimings) {}
+
+    /**
+     * {@code fineTimings} holds every histogram of {@code timings} and the write and query stages in the fine layout
+     * (count, nanoseconds, maximum, then buckets; see {@code Latency}): append_normal, append_rotating and
+     * append_behind_rotation split a write's time under its writer's lock by whether it rotated, waited behind a
+     * rotation, or neither; query_layout, query_select, query_active, query_sealed, query_sst, query_merge and
+     * query_total are the stages of a read. Stages overlap where they run concurrently, so they do not add up.
+     */
+    public Stats stats() {
+        var m = metrics;
+        return new Stats(metadata.requestCount(), m.publications.sum(), m.publicationRetries.sum(), m.queries.sum(),
+                m.writes.sum(), m.writtenRows.sum(), m.appendedBytes.sum(), m.prepared.sum(), m.preparationFailures.sum(),
+                m.rotations.sum(), m.rotationFailures.sum(), m.spareWaitsInFlight.sum(), m.spareWaitsAfterFailure.sum(),
+                m.sealed.sum(), m.sealFailures.sum(), m.metadataNanos.sum(), m.segmentNanos.sum(), m.queryNanos.sum(),
+                m.runOpens.sum(), m.reads(), m.timings(), m.fineTimings());
+    }
+
+    /**
+     * Process-wide state shared by every client: the read cache's accounting ({@code read_cache}), segment tail and
+     * decoding counters ({@code segments}), each shared layout's counters ({@code layouts}) and fine histograms of tail
+     * reads and decoding ({@code fine}). Cumulative; take differences of snapshots.
+     */
+    public static Map<String, Object> processStats() {
+        var out = new LinkedHashMap<String, Object>();
+        var cache = ReadCache.shared();
+        out.put("read_cache", cache == null ? Map.of() : cache.snapshot());
+        out.put("segments", ProcessMetrics.snapshot());
+        out.put("layout_cache", LayoutCache.totals());
+        out.put("layouts", LayoutCache.stats());
+        out.put("metadata_requests", MetaMetrics.snapshot());
+        out.put("fine", ProcessMetrics.fine());
+        return out;
+    }
+
+    /** Provisions the metadata table, catalog and empty shard layouts. */
+    public static IndexCatalog initialize(ReliveClientConfig config) throws IOException {
+        validateRoot(config);
+        try (var metadata = DynamoMetaStore.connect(config.metastore())) {
+            metadata.ensureTable(30_000);
+            return initialize(config, metadata);
+        }
+    }
+
+    /** Opens existing index state using the configured metadata backend. */
+    public static ReliveClient open(ReliveClientConfig config) throws IOException {
+        validateRoot(config);
+        return openExisting(config, DynamoMetaStore.connect(config.metastore()));
+    }
+
+    /** Opens existing index state using an injected metadata backend, owned by this call. */
+    public static ReliveClient open(ReliveClientConfig config, MetaStore metadata) throws IOException {
+        try {
+            validateRoot(config);
+        } catch (IOException | RuntimeException error) {
+            metadata.close();
+            throw error;
+        }
+        return openExisting(config, metadata);
+    }
+
+    static IndexCatalog initialize(ReliveClientConfig config, MetaStore metadata) throws IOException {
+        var existing = metadata.catalog(config.index());
+        IndexCatalog catalog;
+        if (existing.isPresent()) {
+            catalog = existing.get();
+        } else {
+            var candidate = new IndexCatalog(config.index(), UUID.randomUUID(), config.shards());
+            Files.createDirectory(config.cfsRoot().resolve(candidate.storageId().toString()));
+            try (var root = java.nio.channels.FileChannel.open(config.cfsRoot(), java.nio.file.StandardOpenOption.READ)) {
+                root.force(true);
+            }
+            catalog = metadata.initialize(candidate);
+        }
+        verifyCatalog(config, catalog);
+        return catalog;
+    }
+
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata) throws IOException {
+        ObjectStore objects = null;
+        try {
+            var catalog = metadata.catalog(config.index()).orElseThrow(() ->
+                    new IOException("Missing index catalog: " + config.index()));
+            if (config.objectStore() != null) objects = S3ObjectStore.connect(config.objectStore());
+            return new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects);
+        } catch (IOException | RuntimeException error) {
+            if (objects != null) objects.close();
+            metadata.close();
+            throw error;
+        }
+    }
+
+    /** Test access to the L1 storage; production clients use the configured one. */
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects) throws IOException {
+        try {
+            var catalog = metadata.catalog(config.index()).orElseThrow(() ->
+                    new IOException("Missing index catalog: " + config.index()));
+            return new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects);
+        } catch (IOException | RuntimeException error) {
+            metadata.close();
+            throw error;
+        }
+    }
+
+    private ReliveClient(ReliveClientConfig config, MetaStore metadata, Path directory, UUID storageId, ObjectStore objects) {
+        this.config = config;
+        this.metadata = metadata;
+        this.directory = directory;
+        this.storageId = storageId;
+        this.layoutLocation = metadata.location();
+        this.objects = objects;
+        this.mount = mount(directory);
+        // Readers on this host compare the suffix with their own to find writers that share their page cache.
+        this.owner = "client-" + UUID.randomUUID() + (mount == null ? "" : "@" + mount);
+        this.cache = ReadCache.shared(config.readCacheBytes());
+        if (config.reads().shared()) LayoutCache.limit(config.reads().layoutCacheBytes());
+    }
+
+    /**
+     * The running kernel's boot ID and the device number of the superblock holding {@code directory}. Two processes
+     * with the same pair share one page cache and file size for the index's files; anonymous device numbers of network
+     * file systems are unique within a running kernel.
+     */
+    static String mount(Path directory) {
+        try {
+            var boot = Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip();
+            var device = Files.getAttribute(directory, "unix:dev");
+            return boot.isEmpty() ? null : boot + ":" + Long.toHexString(((Number) device).longValue());
+        } catch (IOException | UnsupportedOperationException | IllegalArgumentException | ClassCastException unknown) {
+            return null;
+        }
+    }
+
+    /** Whether the segment's writer is another process of this host on this mount's superblock. */
+    private boolean sameMount(Layout.Segment segment) {
+        return mount != null && config.reads().pageCacheOnSameMount() && segment.owner().endsWith("@" + mount);
+    }
+
+    private static void validateRoot(ReliveClientConfig config) throws IOException {
+        var root = config.cfsRoot().toRealPath();
+        if (!Files.isDirectory(root)) throw new IOException("cfs_root must be an existing directory: " + root);
+        ReliveClientConfig.validateMount(root, Files.readString(Path.of("/proc/self/mountinfo")));
+    }
+
+    private static Path verifyCatalog(ReliveClientConfig config, IndexCatalog catalog) throws IOException {
+        if (!catalog.index().equals(config.index()) || !catalog.shards().equals(config.shards()))
+            throw new IOException("Configured routing differs from the index catalog");
+        var directory = config.cfsRoot().resolve(catalog.storageId().toString());
+        long started = System.nanoTime();
+        while (true) {
+            try {
+                if (!Files.readAttributes(directory, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory())
+                    throw new IOException("Invalid index storage directory: " + directory);
+                return directory;
+            } catch (NoSuchFileException missing) {
+                if (!awaitVisibility(started, config.fileVisibilityTimeoutMillis()))
+                    throw new IOException("Index storage directory is unavailable: " + directory, missing);
+            }
+        }
+    }
+
+    /** Names the index's input once; another input throws {@link Conflict}. */
+    public void bind(String binding) throws IOException {
+        try {
+            metadata.bind(config.index(), binding);
+        } catch (MetaStore.BindingConflict conflict) {
+            throw new Conflict(conflict.getMessage());
+        }
+    }
+
+    /**
+     * Appends the request as one all-or-nothing record and returns once it is forced. A failed write has an
+     * unknown outcome; repeating it with the same values is safe, because a version holds one value.
+     */
+    public Protocol.Ack write(String shardId, Protocol.Write request) throws IOException {
+        Shard shard = shard(shardId);
+        Objects.requireNonNull(request, "Missing write");
+        // Encoding uses only this request's memory and runs before the writer's lock.
+        long started = System.nanoTime();
+        var rows = new TreeMap<SortedRun.Row, SortedRun.Row>();
+        for (var mutation : request.rows()) {
+            var row = new SortedRun.Row(mutation.key(), mutation.ts(), mutation.value());
+            var previous = rows.putIfAbsent(row, row);
+            if (previous != null && !Objects.equals(previous.value(), row.value()))
+                throw new Conflict("One write gives different values for a version");
+        }
+        byte[] record = SegmentFormat.encode(rows.values(), config.maxRecordBytes());
+        long minTs = rows.values().stream().mapToLong(SortedRun.Row::ts).min().orElseThrow();
+        long maxTs = rows.values().stream().mapToLong(SortedRun.Row::ts).max().orElseThrow();
+        metrics.encode.record(System.nanoTime() - started);
+        // Rows are in key order, so the request's key bounds cost nothing; the writer extends its segment's by them.
+        long activation = writer(shard).append(record, rows.size(), minTs, maxTs, rows.firstKey().key(), rows.lastKey().key());
+        metrics.writes.increment();
+        metrics.writtenRows.add(request.rows().size());
+        return new Protocol.Ack(request.rows().size(),
+                new Protocol.Dependency(storageId.toString(), shard.index(), shard.id(), activation));
+    }
+
+    private ShardWriter writer(Shard shard) {
+        var existing = writers.get(shard);
+        if (existing != null) return existing;
+        var layout = layouts(shard);
+        var registration = config.reads().adaptive() ? new SegmentWriter.Registration(storageId, shard.index(), shard.id(), owner) : null;
+        return writers.computeIfAbsent(shard, ignored -> new ShardWriter(directory, layout, owner, registration,
+                config.segmentBytes(), config.prepareTimeoutMillis(), IoExecutor.PREPARATION, background, metrics));
+    }
+
+    private LayoutReader layouts(Shard shard) {
+        return layouts.computeIfAbsent(shard, ignored -> config.reads().shared()
+                ? new LayoutReader(metadata, shard, config.publicationAttempts(), IO, metrics, new LayoutCache.Scope(layoutLocation,
+                        shard.index(), storageId, shard.id()), java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().layoutRefreshMillis()))
+                : new LayoutReader(metadata, shard, config.publicationAttempts(), IO, metrics));
+    }
+
+    /** Reads the segments and SSTs, of a layout whose head read began after this call, that may hold the scans' rows. */
+    public void stream(String shardId, Protocol.Read request, ReadSink sink) throws IOException {
+        stream(shardId, request, sink, Protocol.Consistency.FRESH);
+    }
+
+    /**
+     * Reads with the given consistency. A fresh or {@code after} read sees every write it depends on; an observed read
+     * may not. A client configured with {@code layout_cache: client} takes a fresh layout for every read: its
+     * {@code after} reads still check their dependency, and its observed reads read fresh layouts with observed tails.
+     */
+    public void stream(String shardId, Protocol.Read request, ReadSink sink, Protocol.Consistency consistency) throws IOException {
+        Objects.requireNonNull(request, "Missing read");
+        Objects.requireNonNull(sink, "Missing read sink");
+        Objects.requireNonNull(consistency, "Missing read consistency");
+        Shard shard = shard(shardId);
+        long started = System.nanoTime();
+        metrics.queries.increment();
+        metrics.consistency(consistency.kind()).increment();
+        var reader = layouts(shard);
+        var snapshot = layout(reader, shard, consistency);
+        long laidOut = System.nanoTime();
+        metrics.queryLayout.record(laidOut - started);
+        metrics.queryLayoutAge.record(Math.max(0, laidOut - snapshot.headStarted));
+        var mode = consistency.kind().equals("observed") ? SegmentView.Mode.OBSERVED : SegmentView.Mode.FRESH;
+        reader.entry().hold(snapshot);
+        try (var sources = new Sources(snapshot, request, mode, started)) {
+            metrics.querySelect.record(System.nanoTime() - laidOut);
+            sources.load();
+            if (request.scans().stream().allMatch(Protocol.Scan::point)) points(request, sources, sink);
+            else ranges(request, sources, sink);
+            sources.check();
+        } finally {
+            reader.entry().unhold(snapshot);
+            long elapsed = System.nanoTime() - started;
+            metrics.queryNanos.add(elapsed);
+            metrics.queryTotal.record(elapsed);
+        }
+    }
+
+    /**
+     * Checks a dependency without reading data, for a caller that answers a read some other way: one of another storage,
+     * index or shard throws {@link IllegalArgumentException}; one of a generation the shard never reached fails as an
+     * {@code after} read would. A cached layout that covers it costs no metadata request.
+     */
+    public void check(String shardId, Protocol.Dependency dependency) throws IOException {
+        Objects.requireNonNull(dependency, "Missing read dependency");
+        Shard shard = shard(shardId);
+        layout(layouts(shard), shard, Protocol.Consistency.after(dependency));
+    }
+
+    private LayoutCache.Snapshot layout(LayoutReader reader, Shard shard, Protocol.Consistency consistency) throws IOException {
+        var dependency = consistency.dependency();
+        if (dependency != null && (!dependency.storage().equals(storageId.toString()) || !dependency.index().equals(shard.index())
+                || !dependency.shard().equals(shard.id())))
+            throw new IllegalArgumentException("A read dependency names another index or shard than " + shard);
+        if (consistency.kind().equals("fresh")) return reader.freshSnapshot();
+        long required = dependency == null ? 0 : dependency.generation();
+        if (!config.reads().shared()) {
+            // An age limit of zero admits only a layout whose head read starts after this call.
+            if (dependency == null) metrics.observedFreshLayouts.increment();
+            return reader.atLeast(required, 0);
+        }
+        long maxAge = TimeUnit.MILLISECONDS.toNanos(config.reads().layoutMaxAgeMillis());
+        if (dependency == null) maxAge = Math.min(maxAge, TimeUnit.MILLISECONDS.toNanos(consistency.maxStalenessMillis()));
+        return reader.atLeast(required, maxAge);
+    }
+
+    private void ranges(Protocol.Read request, Sources sources, ReadSink sink) throws IOException {
+        long started = System.nanoTime();
+        var positioned = new ArrayList<List<SortedRun.Rows>>();
+        for (int i = 0; i < request.scans().size(); i++) positioned.add(sources.rows(i));
+        long merging = System.nanoTime();
+        metrics.querySst.record(merging - started);
+        sink.begin(request.ts(), request.scans().size());
+        long[] returned = {0};
+        for (int i = 0; i < request.scans().size(); i++) {
+            int number = i;
+            if (request.scans().get(i).limit() > 0) metrics.scanLimits.add(request.scans().get(i).limit());
+            try {
+                IndexReads.scan(request.scans().get(i), positioned.get(i), entry -> {
+                    // A read past its time limit may meet files reclaimed after its layout was replaced: it stops.
+                    if ((++returned[0] & 255) == 0) sources.checkUnchecked();
+                    sink.entry(number, entry);
+                }, metrics.versionsCompared);
+            } catch (java.io.UncheckedIOException expired) {
+                throw expired.getCause();
+            }
+        }
+        metrics.rowsReturned.add(returned[0]);
+        metrics.queryMerge.record(System.nanoTime() - merging);
+    }
+
+    private void points(Protocol.Read request, Sources sources, ReadSink sink) throws IOException {
+        long started = System.nanoTime();
+        var answers = new ArrayList<SortedRun.Row>();
+        for (int i = 0; i < request.scans().size(); i++) answers.add(sources.point(i));
+        long merging = System.nanoTime();
+        metrics.querySst.record(merging - started);
+        sources.check();
+        sink.begin(request.ts(), answers.size());
+        long returned = 0;
+        for (int i = 0; i < answers.size(); i++) {
+            var row = answers.get(i);
+            if (row != null && row.value() != null) {
+                sink.entry(i, new Protocol.Entry(row.key(), row.ts(), row.value()));
+                returned++;
+            }
+        }
+        metrics.rowsReturned.add(returned);
+        metrics.queryMerge.record(System.nanoTime() - merging);
+    }
+
+    /**
+     * One query's segments and SSTs, pinned in the shared cache for its duration. Every file and descriptor comes from
+     * the one layout the query took, and each segment is read only up to the bound this query fixed for it.
+     */
+    private final class Sources implements AutoCloseable {
+        private final Protocol.Read request;
+        private final SegmentView.Mode mode;
+        private final long deadline;
+        /** Per scan: the segments, and the level-0 and level-1 SSTs in key order, that may hold its rows. */
+        private final List<List<Layout.Segment>> segments = new ArrayList<>();
+        private final List<List<Layout.Run>> level0 = new ArrayList<>(), level1 = new ArrayList<>();
+        private final Map<UUID, SegmentView> views = new ConcurrentHashMap<>();
+        /** Per segment: the end of the prefix this query reads. */
+        private final Map<UUID, Long> bounds = new ConcurrentHashMap<>();
+        private final List<ReadCache.Pin<?>> pins = new ArrayList<>();
+        private final Map<UUID, SortedRun> runs = new ConcurrentHashMap<>();
+
+        Sources(LayoutCache.Snapshot snapshot, Protocol.Read request, SegmentView.Mode mode, long started) {
+            this.request = request;
+            this.mode = mode;
+            this.deadline = started + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().queryMaxMillis());
+            var files = snapshot.layout.files();
+            long ts = request.ts();
+            for (var scan : request.scans()) {
+                var candidates = new ArrayList<>(files.active());
+                candidates.addAll(files.sealed(scan, ts));
+                segments.add(candidates);
+                level0.add(files.level0(scan, ts));
+                level1.add(files.level1(scan, ts));
+                metrics.scans.increment();
+                metrics.layoutFiles[ClientMetrics.ACTIVE].add(files.active().size());
+                metrics.layoutFiles[ClientMetrics.SEALED].add(files.sealedFiles());
+                metrics.layoutFiles[ClientMetrics.LEVEL0].add(files.level0Files());
+                metrics.layoutFiles[ClientMetrics.LEVEL1].add(files.level1Files());
+                metrics.candidates[ClientMetrics.ACTIVE].add(files.active().size());
+                metrics.candidates[ClientMetrics.SEALED].add(candidates.size() - files.active().size());
+                metrics.candidates[ClientMetrics.LEVEL0].add(level0.get(level0.size() - 1).size());
+                metrics.candidates[ClientMetrics.LEVEL1].add(level1.get(level1.size() - 1).size());
+            }
+        }
+
+        /** Fails a read that ran past query_max_ms: files of its layout may no longer be protected. */
+        void check() throws IOException {
+            if (System.nanoTime() - deadline > 0)
+                throw new IOException("Read exceeded query_max_ms; its layout's retired files are no longer protected, retry it");
+        }
+
+        void checkUnchecked() {
+            try { check(); }
+            catch (IOException expired) { throw new java.io.UncheckedIOException(expired); }
+        }
+
+        /**
+         * Loads every segment that some scan may need and no other, and fixes each one's bound: an active segment's
+         * readable end found after this call began, a sealed segment's final length.
+         */
+        void load() throws IOException {
+            long started = System.nanoTime();
+            var needed = new LinkedHashMap<UUID, Layout.Segment>();
+            for (var scanned : segments) for (var segment : scanned) needed.putIfAbsent(segment.id(), segment);
+            var active = new ArrayList<CompletableFuture<Void>>();
+            var sealed = new ArrayList<CompletableFuture<Void>>();
+            for (var segment : needed.values()) {
+                var view = pinSegment(segment);
+                views.put(segment.id(), view);
+                if (segment.active()) {
+                    metrics.accessed[ClientMetrics.ACTIVE].increment();
+                    active.add(view.refresh(mode).thenAccept(bound -> bounds.put(segment.id(), bound)));
+                } else {
+                    metrics.accessed[ClientMetrics.SEALED].increment();
+                    bounds.put(segment.id(), segment.length());
+                    if (!view.loadedThrough(segment)) sealed.add(CompletableFuture.runAsync(() -> {
+                        try { view.loadThrough(segment); }
+                        catch (IOException failure) { throw new java.util.concurrent.CompletionException(failure); }
+                    }, IO));
+                }
+            }
+            IOException failure = null;
+            try {
+                // Wait for every load, so no background read outlives this query's pins.
+                failure = join(active, failure);
+                metrics.queryActive.record(System.nanoTime() - started);
+                failure = join(sealed, failure);
+                metrics.querySealed.record(System.nanoTime() - started);
+            } finally {
+                metrics.segmentNanos.add(System.nanoTime() - started);
+            }
+            if (failure != null) throw failure;
+            check();
+        }
+
+        private SegmentView pinSegment(Layout.Segment segment) throws IOException {
+            var pin = cache.pin(new CacheKey(storageId, segment.id()), SegmentView.class, () -> new SegmentView(
+                    SegmentWriter.path(directory, segment.id()), storageId, segment.id(), sameMount(segment),
+                    config.fileVisibilityTimeoutMillis(), IO, metrics.segmentIo, config.reads().adaptive()));
+            synchronized (pins) { pins.add(pin); }
+            if (pin.reopened()) pin.get().rebuilding();
+            return pin.get();
+        }
+
+        private static IOException join(List<CompletableFuture<Void>> loads, IOException failure) {
+            for (var load : loads) {
+                try { Futures.join(load); }
+                catch (IOException error) { if (failure == null) failure = error; }
+            }
+            return failure;
+        }
+
+        /** The newest version of a point scan's key at or below the read timestamp, tombstones included. */
+        SortedRun.Row point(int number) throws IOException {
+            var scan = request.scans().get(number);
+            long ts = request.ts();
+            SortedRun.Row best = null;
+            for (var segment : segments.get(number)) {
+                var row = views.get(segment.id()).newest(scan.lower(), ts, bounds.get(segment.id()));
+                if (row != null) {
+                    best = IndexReads.newest(best, row);
+                    metrics.versionsCompared.increment();
+                }
+            }
+            var candidates = new ArrayList<>(level0.get(number));
+            candidates.addAll(level1.get(number));
+            candidates.sort(Comparator.comparingLong((Layout.Run run) -> Math.min(ts, run.maxTs())).reversed());
+            for (var ref : candidates) {
+                // Versions are unique, so a file whose newest possible version is older cannot change the answer.
+                if (best != null && best.ts() >= Math.min(ts, ref.maxTs())) break;
+                var run = run(ref);
+                if (!run.mayContain(scan.lower())) {
+                    metrics.bloomNegatives[kind(ref)].increment();
+                    continue;
+                }
+                metrics.searched[kind(ref)].increment();
+                var row = run.visible(scan, ts).next();
+                if (row != null) {
+                    best = IndexReads.newest(best, row);
+                    metrics.versionsCompared.increment();
+                }
+            }
+            return best;
+        }
+
+        /**
+         * Each source's visible rows for one scan. Level-1 runs do not overlap, so they are read one after another and
+         * a run is opened only when the scan reaches it; the level-0 cursors and the first level-1 cursor are
+         * positioned concurrently.
+         */
+        List<SortedRun.Rows> rows(int number) throws IOException {
+            var scan = request.scans().get(number);
+            long ts = request.ts();
+            var rows = new ArrayList<SortedRun.Rows>();
+            for (var segment : segments.get(number)) rows.add(views.get(segment.id()).visible(scan, ts, bounds.get(segment.id())));
+            var level0 = this.level0.get(number);
+            var level1 = new ArrayList<>(this.level1.get(number));
+            if (scan.descending()) java.util.Collections.reverse(level1);
+            var first = new ArrayList<>(level0);
+            if (!level1.isEmpty()) first.add(level1.get(0));
+            var cursors = new ArrayList<CompletableFuture<SortedRun.Rows>>();
+            for (var ref : first) cursors.add(CompletableFuture.supplyAsync(() -> {
+                try { return cursor(ref, scan, ts); }
+                catch (IOException failure) { throw new java.util.concurrent.CompletionException(failure); }
+            }, IO));
+            IOException failure = null;
+            var positioned = new ArrayList<SortedRun.Rows>();
+            // Wait for every cursor, so no background read outlives this query's pins.
+            for (var cursor : cursors) {
+                try { positioned.add(Futures.join(cursor)); }
+                catch (IOException error) { if (failure == null) failure = error; }
+            }
+            if (failure != null) throw failure;
+            rows.addAll(positioned.subList(0, level0.size()));
+            if (!level1.isEmpty()) rows.add(new Consecutive(level1, positioned.get(level0.size()), scan, ts));
+            return rows;
+        }
+
+        private SortedRun.Rows cursor(Layout.Run ref, Protocol.Scan scan, long ts) throws IOException {
+            var run = run(ref);
+            if (scan.point() && !run.mayContain(scan.lower())) {
+                metrics.bloomNegatives[kind(ref)].increment();
+                return () -> null;
+            }
+            metrics.searched[kind(ref)].increment();
+            return run.visible(scan, ts);
+        }
+
+        /** Nonoverlapping runs in scan order, each opened when the previous one is exhausted. */
+        private final class Consecutive implements SortedRun.Rows {
+            private final List<Layout.Run> runs;
+            private final Protocol.Scan scan;
+            private final long ts;
+            private SortedRun.Rows current;
+            private int next = 1;
+
+            Consecutive(List<Layout.Run> runs, SortedRun.Rows first, Protocol.Scan scan, long ts) {
+                this.runs = runs;
+                this.current = first;
+                this.scan = scan;
+                this.ts = ts;
+            }
+
+            @Override public SortedRun.Row next() throws IOException {
+                while (true) {
+                    var row = current.next();
+                    if (row != null || next >= runs.size()) return row;
+                    current = cursor(runs.get(next++), scan, ts);
+                }
+            }
+        }
+
+        SortedRun run(Layout.Run ref) throws IOException {
+            var run = runs.get(ref.id());
+            if (run == null) {
+                check();
+                run = open(ref);
+                runs.put(ref.id(), run);
+                metrics.accessed[kind(ref)].increment();
+            }
+            return run;
+        }
+
+        private SortedRun open(Layout.Run ref) throws IOException {
+            var pin = cache.pin(new CacheKey(storageId, runKey(ref)), SortedRun.class, () -> openRun(ref));
+            synchronized (pins) { pins.add(pin); }
+            return pin.get();
+        }
+
+        @Override public void close() {
+            synchronized (pins) { pins.forEach(ReadCache.Pin::close); }
+        }
+    }
+
+    private static int kind(Layout.Run ref) { return ref.level() == 0 ? ClientMetrics.LEVEL0 : ClientMetrics.LEVEL1; }
+
+    private record CacheKey(UUID storage, Object file) {}
+    private record RunKey(UUID file, int level) {}
+
+    private static Object runKey(Layout.Run ref) { return new RunKey(ref.id(), ref.level()); }
+
+    /** A published SST is complete before its reference; a lookup or cached length on this host may still lag briefly. */
+    private SortedRun openRun(Layout.Run ref) throws IOException {
+        metrics.runOpens.increment();
+        long started = System.nanoTime();
+        SortedRun.Input input;
+        while (true) {
+            try {
+                input = ref.level() == 0 ? new SortedRun.FileInput(runPath(ref.id()), ref.bytes(), metrics.level0Io)
+                        : counted(objects().open(objectName(ref.id()), ref.bytes()), metrics.level1Io);
+                input.size();
+                break;
+            } catch (NoSuchFileException | java.io.EOFException unavailable) {
+                if (!awaitVisibility(started, config.fileVisibilityTimeoutMillis()))
+                    throw new IOException("Published SST is unavailable: " + ref.id(), unavailable);
+            }
+        }
+        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes());
+        try {
+            // The upper bound would cost a read of the last block; the others come with the directory.
+            if (run.count() != ref.rows() || run.minTs() != ref.minTs() || run.maxTs() != ref.maxTs()
+                    || !ref.lower().equals(run.firstKey()))
+                throw new IOException("SST differs from its layout: " + ref.id());
+            return run;
+        } catch (IOException mismatch) {
+            run.close();
+            throw mismatch;
+        }
+    }
+
+    /** Counts an object's opening and range reads. */
+    private static SortedRun.Input counted(SortedRun.Input input, CfsIo io) {
+        io.opening();
+        return new SortedRun.Input() {
+            @Override public long size() throws IOException { return input.size(); }
+            @Override public java.nio.ByteBuffer read(int length, long offset) throws IOException {
+                io.pread();
+                var bytes = input.read(length, offset);
+                if (bytes != null) io.read(bytes.remaining());
+                return bytes;
+            }
+            @Override public void close() throws IOException { input.close(); }
+        };
+    }
+
+    private ObjectStore objects() throws IOException {
+        if (objects == null) throw new IOException("This index holds level-1 SSTs but no object_store is configured");
+        return objects;
+    }
+
+    private Path runPath(UUID id) { return directory.resolve(id + ".sst"); }
+
+    static String objectName(UUID storageId, UUID id) { return storageId + "/" + id + ".sst"; }
+
+    private String objectName(UUID id) { return objectName(storageId, id); }
+
+    private Shard shard(String id) {
+        if (id == null || java.util.Collections.binarySearch(config.shards(), id) < 0)
+            throw new IllegalArgumentException("Unknown shard: " + id);
+        return new Shard(config.index(), id);
+    }
+
+    private static boolean awaitVisibility(long started, int timeoutMillis) throws IOException {
+        long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMillis) - (System.nanoTime() - started);
+        if (remaining <= 0) return false;
+        try {
+            Thread.sleep(Math.min(50, Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining))));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for index storage", interrupted);
+        }
+        return true;
+    }
+
+    /** Seals this client's segments; segments that cannot be sealed stay active and readable. */
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        writers.values().forEach(writer -> writer.close(CLOSE_TIMEOUT_MILLIS));
+        background.shutdown();
+        layouts.values().forEach(LayoutReader::close);
+        metadata.close();
+        if (objects != null) objects.close();
+    }
+}

@@ -1,9 +1,8 @@
-/build/
-/target/
+build/
+target/
 /develop/
-/results/
-/logs/
 .env
 .env.*
 !.env.example
 !.env.*.example
+__pycache__/

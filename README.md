@@ -1,251 +1,89 @@
 # Relive
 
-Relive is a serverless index project for real-time lakehouses. Its storage model
-is a versioned ordered KV: `(key, ts, value)`. Pixels or another caller owns
-transactions, timestamp assignment, index-key encoding and safe read points.
-Relive owns version lookup, persistence and storage maintenance.
+Relive is a serverless, versioned, ordered key-value index for real-time lakehouses fed by ordered CDC. There is no Relive server: an embedded client in each caller process appends to its own segments on a shared NFS filesystem (CFS/EFS) and registers them in a DynamoDB metadata table. Any number of clients read and write the same index concurrently. A separate maintenance job, run on short-lived compute, turns sealed segments into SSTs and lowers them to object storage.
 
-Instances share an NFSv4 journal, metadata and level-0 files on CFS/EFS. Level-1
-files reside in COS/S3 and are read by range without a local disk cache. Writes
-acknowledge after the shared journal and its atomically published byte boundary
-are forced. Actual cloud durability,
-cross-host visibility and serverless deployment still require acceptance on the
-selected environment.
+- **Versioned.** Every entry is `(key, ts, value)`. A read at `ts` returns, per key, the newest version at or below `ts`; a null value is a tombstone.
+- **Durable on acknowledgement.** A write returns after its record is forced to its segment. Every fresh read issued afterwards, by any client, sees it. A read may instead name the writes it depends on (`after`), or accept a recent prefix (`observed`: one bound per active segment, fixed from what the host already knows, never extended during the read), to skip metadata requests.
+- **Caller-owned transactions.** Timestamps, commit decisions and safe read points come from the caller.
 
-## Build and run
+See [architecture](docs/architecture.md) and the [storage format](docs/format.md).
 
-Use JDK 17, Maven and Linux. Configure a mounted CFS/EFS directory and a dedicated
-COS/S3 prefix using the [storage configuration](docs/local-protocol.md#cloud-storage-configuration).
-Production startup rejects local filesystems and unsafe NFS mount options.
-From this repository:
+## Modules
 
-```bash
-mvn package
-java -jar build/relive.jar /path/to/relive.json 7001
-java -jar build/relive.jar /path/to/relive.json 7002
-```
+| Module | Artifact | Role |
+| --- | --- | --- |
+| `client` | `relive-client.jar`, `relive-client-cli.jar` | Embedded read/write library, the maintenance round, and a one-operation CLI |
+| `compactor` | `relive-compactor.jar` | Self-contained maintenance job, one round per start |
+| `scripts` | `run_maintenance.py` | Local scheduler that starts the job like short-lived compute |
 
-Both instances must use the same shared directory and object namespace. The
-directory's parent must already exist on the mount. Servers bind to loopback;
-port 0 chooses a free port and prints a `LISTENING` line. Stop with Ctrl-C.
+## Build
 
-Write a caller-assigned version, then read it through the other instance:
+JDK 17 and Maven 3.9:
 
 ```bash
-curl --fail-with-body http://127.0.0.1:7001/write \
-  -H 'Content-Type: application/json' \
-  -d '{"rows":[{"key":"100001","ts":20,"value":"aa"}]}'
-curl --fail-with-body --no-buffer http://127.0.0.1:7002/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"ts":25,"scans":[{"lower":"100001","lowerInclusive":true,"upper":"100001","upperInclusive":true,"descending":false,"limit":1}]}'
+mvn -DskipITs install  # unit tests; installs relive-client for embedding
 ```
 
-The NDJSON result contains an entry with `{"key":"100001","ts":20,"value":"aa"}`
-and ends with `{"done":true,"counts":[1]}`. A write with a
-new timestamp updates the logical key; an explicit `"value":null` writes a
-versioned tombstone. An empty value is valid. The caller includes table/index
-namespaces and any secondary-index PK in the encoded key.
+## Run
 
-The [protocol](docs/local-protocol.md) specifies requests, encoding,
-visibility, persistence, limits and failure behavior. The
-[design contract](docs/index-service.md) defines lakehouse responsibility and
-serverless requirements; the [architecture](docs/architecture.md) explains storage.
-
-## Tests and bounded POC
+Start a DynamoDB endpoint. For development, use [DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.html):
 
 ```bash
-mvn test
-python3 -m unittest discover -s src/test/python -p 'test_*.py'
+java -Djava.library.path=DynamoDBLocal_lib -jar DynamoDBLocal.jar -sharedDb -dbPath DATA_DIR -port 8000
 ```
 
-The unit suite uses test-only temporary filesystems and a loopback S3 fixture;
-these are boundary substitutes, not a production local-storage mode. It checks externally
-assigned and out-of-order timestamps, zero/max timestamps, tombstones,
-reinsertion, independent range oracles, history skipping, malformed input,
-conflicting immutable versions, corruption, maintenance races, pinned readers,
-cross-process reads, unpublished-tail recovery, rejected published corruption,
-automatic backlog resumption and forced process termination after an ACK.
-`mvn -Dtest=IndexStoreTest test` runs the focused storage checks. The Python
-suite requires a Linux C compiler and loopback HTTP. It checks the test
-injector's write, rename, directory-relative rename and unlink boundaries,
-and verifies point-stream completion and the pre-stream error response used
-by the recovery probe. Allow 60 seconds.
-
-### Explicit deployment probes
-
-For explicit process interruption checks on real CFS/COS, build the test-only
-Linux syscall injector and run the bounded probe:
+Mount CFS/EFS as a writable, hard NFSv4 mount with ordinary attribute and lookup caching. The client rejects `soft`, `noac`, `lookupcache=none` and `actimeo=0`. Segments written by the reading process are read through the page cache up to their writer's durable end; others are read with exact `O_DIRECT` reads through a bundled native library (Linux x86-64, glibc 2.28 or later; `-Drelive.native.disabled=true` turns it off). Without it, reads use Java `O_DIRECT` aligned to the mount's block size; mount with `bsize=4096` to keep those small. Then adapt [config/client.yaml](config/client.yaml): `cfs_root` is an existing empty directory on that mount, `shards` are the index's shard IDs, `metastore` names the endpoint, table, namespace and credential variables, and `object_store` names the bucket for level-1 SSTs.
 
 ```bash
-cc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
-  src/test/native/journal_fault.c -ldl -o build/journal_fault.so
-python3 src/test/python/recovery_probe.py build/relive.jar build/journal_fault.so \
-  /path/to/relive.json /mnt/cfs/FRESH_RECOVERY_RUN
+CLI=client/build/relive-client-cli.jar
+java -jar $CLI client.yaml init
+echo '{"rows":[{"key":"0a01","ts":5,"value":"ff"}]}' | java -jar $CLI client.yaml write default
+echo '{"ts":5,"scans":[{"lower":null,"lowerInclusive":false,"upper":null,"upperInclusive":false,"descending":false,"limit":0}]}' \
+  | java -jar $CLI client.yaml read default
+java -jar compactor/build/relive-compactor.jar client.yaml        # one maintenance round
 ```
 
-The injector is excluded from the server artifact. Eight serial cases pause
-actual journal appends, boundary/layout renames and uploaded compaction output;
-they resume or kill the owning process and check fixed historical values,
-tombstones, empty values, replacement writes and automatic maintenance. Each
-case derives a fresh CFS directory and COS prefix from the supplied configuration.
-Temporary files, effective configurations and logs stay on CFS. Each case has a
-180-second watchdog, 30-second startup and 10-second process-exit limits, 256 MiB
-heap per process, disabled block cache and a 1 GiB aggregate RSS limit. Planned
-storage budgets are 16 MiB CFS and 1 MiB COS per case, with fewer than 1,000 COS
-calls; failed states are retained. Stop on the first failed case.
-Use `--case CASE_NAME` with a fresh output directory for a single failure diagnostic.
-These checks cover one host/NFS client and process loss, not cross-host lease
-revocation, power loss, autoscaling, Trace throughput or storage billing. SDK
-counters from killed processes are lower bounds; preserve the same-run reports.
+Keys and values are lowercase hex. A failed write has an unknown outcome; repeating it with the same values is safe.
 
-For an explicit NFS syscall diagnostic, run
-`python3 src/test/python/cfs_latency_probe.py /mnt/cfs/FRESH_OUTPUT`.
-It requires an actual NFS mount, checks a 4 KiB payload over 32 rounds, and has
-a 60-second internal budget. Bound the outer process separately for hard-NFS
-stalls. Its mount counters include all clients on that host using the mount;
-they are not automatically attributable to one process.
+Embedded use:
 
-For a metadata-publication diagnostic, run
-`java -Xmx128m -cp build/test-classes:build/relive.jar org.relive.MetadataProbe /mnt/cfs/FRESH_OUTPUT`.
-It compares paths with directory-relative operations in four serial cases,
-each with four 128-byte file-force/atomic-replace/directory-force cycles and
-exact readbacks. Allow 120 seconds internally, a 180-second outer limit,
-512 MiB RSS and 2 MiB CFS including reports. Keep JVM temporary files and logs
-on CFS. It makes no COS calls and does not certify service recovery or throughput.
+```java
+var config = ReliveClientConfig.load(Path.of("client.yaml"));
+ReliveClient.initialize(config);
+try (var client = ReliveClient.open(config)) {
+    client.write("default", new Protocol.Write(List.of(new Protocol.Mutation("0a01", 5, "ff"))));
+    var ack = client.write("default", new Protocol.Write(List.of(new Protocol.Mutation("0a01", 6, "fe"))));
+    client.stream("default", new Protocol.Read(5, List.of(scan)), sink);                    // fresh
+    client.stream("default", new Protocol.Read(6, List.of(scan)), sink,
+            Protocol.Consistency.after(ack.dependency()));                                   // sees that write
+}
+```
 
-For a concurrent journal-observation diagnostic, run
-`java -Xmx512m -Drelive.memtable.bytes=67108864 -cp build/test-classes:build/relive.jar org.relive.JournalReadProbe FRESH_CFS_CONFIG.json FRESH_REPORT.json`.
-It checks 64 keys at two historical snapshots, first with four readers (64 Gets),
-then with 64 readers (1,024 Gets). Allow 120 seconds per phase, a 240-second outer
-limit, 1.5 GiB RSS and 4 MiB CFS state. Keep temporary files and logs on CFS.
-It makes no object writes and records mount counters around each phase. This
-finite engine-API check uses a fitting Memtable; HTTP, L1 and Trace replay need
-separate acceptance.
+Closing a client seals its segments. `ReliveClient.processStats()` reports the process-wide read cache, tail reads, layout cache and metadata requests by operation.
 
-For a sorted-file write and sequential-read diagnostic, run
-`java -Xmx128m -cp build/test-classes:build/relive.jar org.relive.SortedWriteProbe FRESH_CFS_CONFIG.json`.
-The configured state directory must be absent on a valid CFS mount. It writes
-50,000 deterministic rows, verifies every row and records a file SHA-256 plus
-mount counters around the write and full verification read. Allow at most 120 seconds, 512 MiB RSS and
-8 MiB state; place JVM temporary files and logs on CFS. It makes no COS calls
-and does not measure service ACK throughput. Compare fresh directories and
-identical content hashes before attributing differences to buffering.
+## Maintenance
 
-For a fixed-size CFS-to-COS upload diagnostic, run
-`java -Xmx128m -cp build/test-classes:build/relive.jar org.relive.UploadProbe FRESH_CFS_CONFIG.json [EXISTING_CFS_INPUT]`.
-An optional existing CFS file is read without modification and uploaded under a
-fresh object name. Readback compares every byte in 1 MiB chunks; only the fully
-verified, unpublished diagnostic object is deleted. Failed attempts retain the
-source, first error and SDK counters, including retries.
-Use an absent CFS state directory and a dedicated COS prefix. It uploads
-3 MiB plus 17 deterministic bytes, verifies every byte using conditional range
-reads, and deletes only that verified unpublished object. It retains the CFS
-source and records upload time, SDK counters and mount counters. Allow at most
-120 seconds, 512 MiB RSS, 8 MiB CFS state and one COS object per run; put JVM
-temporary files and logs on CFS. Failed or unknown-result objects are retained.
+Each start of `relive-compactor.jar` runs one round and exits. The round takes each shard's lease, flushes sealed segments to level-0 SSTs, lowers level-0 SSTs to object storage, records the files each publication replaced, writes layout checkpoints, and prints one JSON report per shard; it exits with status 1 if a shard failed. Options: `--shard ID` (repeatable), `--temporary DIR`, `--no-flush`, `--no-lower`, `--no-checkpoint`, `--plan-collection` (report which replaced files a collector could delete and why). Limits come from the `maintenance` section of the configuration.
 
-For a read-only inventory of the configured L1 prefix, run
-`java -cp build/test-classes:build/relive.jar org.relive.StorageInventoryProbe CONFIG.json /mnt/cfs/FRESH_REPORT.json`.
-It inspects at most 1,000 objects with a 30-second API budget and fails on a
-truncated listing. It reports retained bytes and storage classes, including old
-and failed outputs; it neither deletes objects nor reconstructs request bills.
-
-For a read-only Bloom-filter diagnostic on an existing CFS state with L0 files,
-run `java -Xmx256m -cp build/test-classes:build/relive.jar org.relive.BloomProbe EXISTING_CFS_CONFIG.json /mnt/cfs/FRESH_REPORT.json`.
-It selects the largest live L0 file, capped at 64 MiB, checks every historical
-key for false negatives, and tests up to 100,000 generated in-range absent keys.
-A full second iteration removes real-key collisions before counting positives.
-These generated misses are not a Trace workload or a service latency benchmark.
-Allow 120 seconds, 512 MiB RSS and up to three file-length reads; there are no
-COS calls or index writes. Place temporary files and logs on CFS.
-
-For a stopped state's first L1 metadata access, use
-`java -Xmx1g -Drelive.memtable.bytes=268435456 -cp build/test-classes:build/relive.jar org.relive.OpenProbe EXISTING_CFS_CONFIG.json /mnt/cfs/FRESH_REPORT.json`.
-All writers must remain stopped. The probe rejects a journal tail whose
-conservative memory bound could trigger a flush on open, then compares layout
-bytes and journal size/modification time after closing. It also rejects an
-unpublished journal suffix or four or more L0 files that could trigger recovery
-or automatic maintenance. It records the largest
-L1's lower-bound point twice and overlapping Stats waits, including any lock
-owner diagnostic. Bound each fresh process to 120 seconds and 1.5 GiB RSS;
-store temporary files/logs on CFS. The first-read time includes observer cost,
-and only process metadata is cold. This is neither a value oracle nor a
-throughput measurement; it sends no mutations or maintenance RPCs.
-
-To compare filter allocation changes on that same input, use
-`org.relive.BloomRewriteProbe EXISTING_CFS_CONFIG.json /mnt/cfs/FRESH_OUTPUT_DIRECTORY`
-with the same classpath. It writes an unpublished copy, compares every
-key/timestamp/value with the source, and repeats the absent-key check. Budget
-120 seconds, 512 MiB RSS, 64 MiB output and 385 MiB reads per case. It does not
-change the source index or publish to COS.
-
-For a bounded insertion-path comparison, run
-`java -Xmx512m -Drelive.memtable.bytes=67108864 -cp build/test-classes:build/relive.jar org.relive.InsertProbe FRESH_CFS_CONFIG.json /mnt/cfs/FRESH_REPORT.json`.
-It loads 50,000 even keys into COS L1, inserts 50,000 interleaved odd keys with
-four outstanding 1,000-row batches, and checks every ordered key/timestamp/value.
-All versions are baseline zero. The engine API diagnostic excludes adapter
-overhead and is neither Trace replay nor a sustained-update test. Loading and
-its explicit compaction are separate from insertion ACKs and normal drain,
-which starts after all requests ACK and checks background activity/eligibility.
-Use a fresh CFS directory/COS prefix per case; bound it to 300 seconds, 1 GiB RSS,
-256 MiB CFS state, 64 MiB uploaded data and 10,000 SDK calls. Keep JVM temporary
-files and logs on CFS, serialize comparisons, and stop on the first failure.
-
-For a finite batch-write and static lookup diagnostic against a fresh cloud
-server, run `java -Djdk.httpclient.disableRetryConnect=true -cp build/test-classes:build/relive.jar org.relive.LookupProbe HTTP_URL 256 /mnt/cfs/FRESH_REPORT.json`.
-An optional final `READ_CLIENTS` argument accepts 1 (default) or 3; each group
-always checks the same three requests. Reports preserve per-call latency,
-group elapsed time and host-wide NFS counter snapshots around the query phase.
-Use a separate fresh state/prefix for the supported 2,048-key case. Each HTTP request allows 60 seconds. Bound each
-driver to 240 seconds and set JVM temporary/error files and logs to CFS; use a
-256 MiB server heap, 4 MiB Memtable and 128 MiB driver heap. Stop on the first
-failure and retain its state because timed-out writes have unknown outcomes.
-The probe checks distinct values over HTTP streams at four snapshots after out-of-order versions,
-deletes, reinsertion and maintenance. It records per-query times and SDK counter
-snapshots over point, 1%, 10% and full key ranges. Three samples per case are
-diagnostic observations, not stable tail percentiles. It is not Trace replay,
-a sustainable-load test or a query-speedup comparison.
-Its `forced_maintenance_seconds` and `after_forced_maintenance` fields describe
-explicit flush/full-compaction requests, not a normal background-idle barrier.
-
-For the bounded two-process publication diagnostic, use Python 3 and the actual
-cloud configuration:
+Start it from any scheduler: a cron job, a managed timer that launches a function or one-off container, or an event source that passes the affected `--shard`. Repeated, overlapping or missed starts are safe; later rounds do any remaining work. Locally, `scripts/run_maintenance.py` imitates short-lived compute: it starts a fresh JVM per round with a heap limit, a private temporary directory, a wall-clock limit enforced with `SIGKILL`, optional overlap and random kills, and logs each round as one JSON line:
 
 ```bash
-python3 scripts/probe_relive.py build/relive.jar build/test-classes \
-  /path/to/relive.json /mnt/cfs/probe-results --maintenance
+scripts/run_maintenance.py --jar compactor/build/relive-compactor.jar --config client.yaml \
+  --interval 30 --timeout 900 --memory-mb 2048 --log maintenance.jsonl
 ```
 
-The script runs the Java oracle against two processes, using fresh output and CFS state
-directories and a dedicated object prefix. It checks hand-written histories and
-complete results at five read timestamps. This explicit probe performs cloud
-writes; it is not part of `mvn test`, a saturation benchmark or cross-host
-acceptance. Keep its logs and reports on CFS when local storage is prohibited.
-Setup allows 10 seconds per server, execution 120 seconds and sampled CFS state
-1 GiB, with a 2 GiB free-space preflight (state budget plus reserve). Servers use 256 MiB heaps and the
-driver 128 MiB. COS object size, request costs and hard-NFS stalls are not
-bounded by those samples; the report is not a total cloud resource measurement.
-Use `--keys-per-namespace 32` for the smaller cloud diagnostic (default 512).
-With maintenance enabled, both sizes publish the baseline to COS before updates;
-the smaller case does not establish the capacity or throughput of the larger one.
+Maintenance never deletes files or objects; a collection plan only reports. See [architecture](docs/architecture.md#maintenance).
 
-## SIBench integration
-
-[SIBench](https://github.com/gengdy1545/SIBench) owns Trace interpretation,
-workload scheduling, adapters and independent replay validation. This HTTP
-protocol is separate from SIBench's gRPC Index Service; adding the submodule does
-not certify an adapter or enroll it in formal comparisons.
-
-When checked out under `index/relive/`, build into the parent repository:
+## Test
 
 ```bash
-mvn -f index/relive/pom.xml -Drelive.build.directory="$PWD/build/index/relive" package
+mvn test                                         # unit tests
+python3 -m unittest discover -s src/test/python  # scheduler tests
+RELIVE_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \
+RELIVE_IT_CFS_ROOT=/mnt/cfs/relive-it mvn -pl client verify   # integration tests
 ```
 
-Preserve historical reports and their matching frozen binaries. The current
-executable requires `journal.end` and timestamp-bounded SSTs. Use fresh state;
-retain a matching frozen binary for historical experiment state.
-There is no migration or compatibility reader. SIBench's HTTP-to-gRPC bridge owns
-Trace adaptation and request-private overlays; the engine does not read Traces.
+Unit tests cover the segment format and torn tails, local durable ends and their failure cases, scripted cached sizes, page caches and servers for uncached and observed tail reads, the shared layout cache (catch-up, checkpoint recovery after missing events, stale refreshes, failures, coalescing), read dependencies, retirement records and collection plans, the segment lifecycle and its layout events, file statistics and the pruning of files before they are opened, client writes and reads, rotations with unknown or unavailable publications, failed or slow spare preparation, failed appends, and maintenance under contention, unknown outcomes, lost leases, failed uploads, corrupt inputs and concurrent layout changes, including parallel against serial flushes and reads across output boundaries. The integration tests run the metadata protocol, clients, rotations and maintenance against DynamoDB and the mounted filesystem. Without `RELIVE_IT_CFS_ROOT` they use a local temporary directory. Optional variables:
 
-Generated output and optional development notes stay out of source delivery.
+- `RELIVE_IT_PEER_ROOT`: the same directory through a second, independently cached mount (for example `nosharecache`). Readers on it must see every acknowledged write, also across rotations.
+- `RELIVE_IT_COS_BUCKET`: lowers to a real COS bucket. The test removes the objects it uploads.

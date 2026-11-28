@@ -1,0 +1,65 @@
+cfs_root: /mnt/cfs/relive
+index: example
+shards: [default]
+publication_attempts: 12
+file_visibility_timeout_ms: 5000
+# Three independent sizes: a write request's record (at most the format's 8 MiB), the length at which a
+# segment rotates to its prepared spare, and maintenance's sst_bytes below.
+max_record_bytes: 8388608
+segment_bytes: 16777216
+# A write waits at most this long for a spare segment that is still being created and registered.
+prepare_timeout_ms: 30000
+# Shared by every client in a process (the largest value among them): open files, decoded segment prefixes and
+# SST blocks. Processes on one node add up; a decoded segment takes about 5x its file size.
+read_cache_bytes: 536870912
+# A scan moving through consecutive SST blocks fetches up to this many bytes of them with one read.
+read_ahead_bytes: 262144
+metastore:
+  backend: dynamodb
+  endpoint: http://127.0.0.1:8000
+  region: us-east-1
+  table: relive_metadata
+  namespace: dev
+  access_key_env: RELIVE_METADATA_ACCESS_KEY
+  secret_key_env: RELIVE_METADATA_SECRET_KEY
+  request_timeout_ms: 2000
+  retries: 2
+# Level-1 SSTs; required once maintenance lowers data and by every reader afterwards.
+object_store:
+  endpoint: https://cos-internal.ap-guangzhou.tencentcos.cn
+  region: ap-guangzhou
+  bucket: example-bucket-1250000000
+  prefix: relive
+  addressing: virtual_hosted
+  access_key_env: COS_SECRET_ID
+  secret_key_env: COS_SECRET_KEY
+# One maintenance round; read by the maintenance job only.
+maintenance:
+  flush_min_segments: 4
+  flush_min_bytes: 67108864
+  flush_max_wait_ms: 60000
+  # A flush holds its input's decoded rows; it reads this many files and writes this many SSTs at once,
+  # with at most flush_read_bytes of undecoded input in memory.
+  flush_max_input_bytes: 67108864
+  flush_concurrency: 4
+  flush_read_bytes: 67108864
+  lower_min_runs: 4
+  lower_min_bytes: 268435456
+  lower_max_input_bytes: 536870912
+  sst_bytes: 67108864
+  checkpoint_events: 256
+  max_runtime_ms: 600000
+  lease_ms: 60000
+  stale_segment_ms: 3600000
+# How reads find segment tails and layouts; the defaults are shown. Fresh reads keep their guarantee with every
+# setting; layout_max_age_ms bounds after(...) and observed reads.
+# reads:
+#   tail_reads: adaptive          # adaptive: a local writer's durable end, else exact uncached reads; uncached: aligned O_DIRECT for all
+#   same_mount: direct            # page_cache: page cache and cached size for writers in other processes on this superblock
+#   layout_cache: process         # process: one layout per shard shared by the process's clients; client: one per client
+#   layout_refresh_ms: 0          # background refresh period of a shared layout, 0 = only when reads need one
+#                                 # (after/observed reads past half their age limit also renew it in the background)
+#   layout_max_age_ms: 60000      # A: oldest layout an after(...) or observed read may begin on
+#   query_max_ms: 600000          # Q: a read that ends later fails
+#   retired_grace_ms: 900000      # G: replaced files stay this long; must exceed A + Q + clock_skew_ms
+#   clock_skew_ms: 5000           # ε
