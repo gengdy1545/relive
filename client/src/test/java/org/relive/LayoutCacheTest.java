@@ -28,7 +28,7 @@ public class LayoutCacheTest {
     private final List<Object> users = new ArrayList<>();
     private final List<Runnable> releases = new ArrayList<>();
 
-    @Before public void initialize() {
+    @Before public void initialize() throws IOException {
         store = new MemoryMetaStore() {
             @Override public ShardHead head(Shard target) {
                 var gate = headGate;

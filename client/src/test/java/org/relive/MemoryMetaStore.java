@@ -74,7 +74,7 @@ class MemoryMetaStore implements MetaStore {
 
     @Override public synchronized Optional<IndexCatalog> catalog(String index) { return Optional.ofNullable(catalogs.get(index)); }
 
-    @Override public synchronized IndexCatalog initialize(IndexCatalog candidate) {
+    @Override public synchronized IndexCatalog initialize(IndexCatalog candidate) throws IOException {
         var existing = catalogs.get(candidate.index());
         if (existing != null) return existing;
         for (var id : candidate.shards()) shards.putIfAbsent(new Shard(candidate.index(), id), new State());

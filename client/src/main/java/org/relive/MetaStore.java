@@ -91,6 +91,11 @@ public interface MetaStore extends AutoCloseable {
         LeaseLost(String message) { super(message); }
     }
 
+    /** A request may or may not have taken effect; repeating it with the same arguments is safe. */
+    final class UnknownOutcome extends IOException {
+        UnknownOutcome(String message, Throwable cause) { super(message, cause); }
+    }
+
     /** Connects to the configured DynamoDB-compatible metadata service. */
     static MetaStore connect(ReliveClientConfig.Database config) throws IOException {
         return DynamoMetaStore.connect(config);
@@ -98,7 +103,10 @@ public interface MetaStore extends AutoCloseable {
 
     Optional<IndexCatalog> catalog(String index) throws IOException;
 
-    /** Publishes routing after every declared head exists, or returns the existing catalog. */
+    /**
+     * Publishes routing after every declared head exists, or returns the existing catalog. Throws
+     * {@link UnknownOutcome} when it cannot tell whether the candidate was published.
+     */
     IndexCatalog initialize(IndexCatalog candidate) throws IOException;
 
     /** Records the index's identity once; a later call must name the same one. */

@@ -27,6 +27,8 @@ Data moves `client segment → sealed segment → level-0 SST on CFS → level-1
 
 An index is a set of shards named in its catalog; the caller routes each operation to one shard. An entry is `(key, ts, value)`; keys and values are opaque bytes and a null value is a tombstone. A version `(key, ts)` holds one value. A read at `ts` returns, per key, the newest version at or below `ts`, and omits keys whose newest version is a tombstone. Timestamps, transaction outcomes and safe read points belong to the caller.
 
+Any number of processes may initialize an index at once, without coordinating. Each one that finds no catalog creates a storage directory under a new storage identity, sets the shard heads to generation zero where they are absent or still zero, and publishes its catalog with a conditional write. Exactly one catalog is published. The others read it, remove their own empty directories and check their configured shards against it. An initializer that cannot tell whether its catalog was published retries with the same identity, up to three attempts; if the outcome is still unknown, it keeps the directory and fails.
+
 ## Layout
 
 Each shard has an append-only log of layout events in the metadata table. The log's length is the shard's layout generation. A segment is in one of three states:

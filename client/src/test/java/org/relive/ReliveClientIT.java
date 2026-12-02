@@ -26,12 +26,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -206,13 +208,55 @@ public class ReliveClientIT {
         for (int i = 0; i < 128; i++) ids.add("s" + i);
         var candidate = new IndexCatalog("interrupted", UUID.randomUUID(), ids);
         try (var initializer = intercepted(new AppendTimeout(true))) {
-            assertThrows(IOException.class, () -> initializer.initialize(candidate));
+            assertThrows(MetaStore.UnknownOutcome.class, () -> initializer.initialize(candidate));
         }
         try (var reader = store()) {
             assertTrue(reader.catalog(candidate.index()).isEmpty());
             assertEquals(candidate, reader.initialize(candidate));
             for (String id : ids) assertEquals(0, reader.head(new Shard(candidate.index(), id)).generation());
         }
+    }
+
+    @Test public void aRacedInitializerUsesTheWinnersDirectoryAndRemovesItsOwn() throws Exception {
+        var raced = new ReliveClientConfig(config.cfsRoot(), "raced", config.shards(), config.metastore(), 12, 5000);
+        var before = directories();
+        var winner = new AtomicReference<IndexCatalog>();
+        // The other initializer publishes between this one's shard preparation and its catalog publication.
+        var interleaving = new ExecutionInterceptor() {
+            @Override public void afterExecution(Context.AfterExecution context, ExecutionAttributes attributes) {
+                if (context.request() instanceof TransactWriteItemsRequest && winner.get() == null) {
+                    try (var other = store()) {
+                        winner.set(ReliveClient.initialize(raced, other));
+                    } catch (IOException error) { throw new AssertionError(error); }
+                }
+            }
+        };
+        IndexCatalog catalog;
+        try (var initializer = intercepted(interleaving)) { catalog = ReliveClient.initialize(raced, initializer); }
+        assertEquals(winner.get(), catalog);
+        assertEquals(Set.of(catalog.storageId().toString()), added(before));
+    }
+
+    @Test public void anInterruptedInitializationIsCompletedWithOneDirectory() throws Exception {
+        var interrupted = new ReliveClientConfig(config.cfsRoot(), "retried", config.shards(), config.metastore(), 12, 5000);
+        var before = directories();
+        IndexCatalog catalog;
+        // The shard preparation lands but reports a timeout; the retry publishes the same candidate.
+        try (var initializer = intercepted(new AppendTimeout(true))) { catalog = ReliveClient.initialize(interrupted, initializer); }
+        try (var reader = store()) { assertEquals(catalog, reader.catalog("retried").orElseThrow()); }
+        assertEquals(Set.of(catalog.storageId().toString()), added(before));
+    }
+
+    private Set<String> directories() throws IOException {
+        try (var entries = java.nio.file.Files.list(config.cfsRoot())) {
+            return entries.map(path -> path.getFileName().toString()).collect(java.util.stream.Collectors.toSet());
+        }
+    }
+
+    private Set<String> added(Set<String> before) throws IOException {
+        var after = new java.util.HashSet<>(directories());
+        after.removeAll(before);
+        return after;
     }
 
     @Test public void aLostCatalogCannotRebindAcknowledgedData() throws Exception {

@@ -251,7 +251,7 @@ final class DynamoMetaStore implements MetaStore {
             if (absent && error instanceof TransactionCanceledException cancelled
                     && cancelled.cancellationReasons().stream().anyMatch(reason -> "ConditionalCheckFailed".equals(reason.code())))
                 throw new IOException("Missing index catalog with nonempty or invalid shard metadata", error);
-            throw new IOException("Index initialization outcome unavailable; retry initialization", error);
+            throw new UnknownOutcome("Index initialization outcome unavailable; retry initialization", error);
         }
     }
 

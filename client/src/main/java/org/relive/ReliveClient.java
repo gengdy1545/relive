@@ -41,6 +41,8 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     private static final long CLOSE_TIMEOUT_MILLIS = 30_000;
+    /** Publications of one initialization candidate before an unknown outcome is left to the caller. */
+    static final int INITIALIZATION_ATTEMPTS = 3;
     private static final Executor IO = IoExecutor.POOL;
 
     private final ReliveClientConfig config;
@@ -149,14 +151,39 @@ public final class ReliveClient implements AutoCloseable {
             catalog = existing.get();
         } else {
             var candidate = new IndexCatalog(config.index(), UUID.randomUUID(), config.shards());
-            Files.createDirectory(config.cfsRoot().resolve(candidate.storageId().toString()));
+            var directory = config.cfsRoot().resolve(candidate.storageId().toString());
+            Files.createDirectory(directory);
             try (var root = java.nio.channels.FileChannel.open(config.cfsRoot(), java.nio.file.StandardOpenOption.READ)) {
                 root.force(true);
             }
-            catalog = metadata.initialize(candidate);
+            catalog = publish(metadata, candidate);
+            // Another initializer's catalog was published, so no catalog can name this candidate's directory.
+            if (!catalog.storageId().equals(candidate.storageId())) {
+                try {
+                    Files.delete(directory);
+                } catch (IOException ignored) {
+                    // An unreferenced directory costs only its entry.
+                }
+            }
         }
         verifyCatalog(config, catalog);
         return catalog;
+    }
+
+    /**
+     * Publishes the candidate or returns the catalog published first. An unknown outcome is retried with the same
+     * candidate, so a publication that lands late and its retry name one directory. When the outcome stays unknown
+     * the directory is kept, since a late publication may still name it.
+     */
+    private static IndexCatalog publish(MetaStore metadata, IndexCatalog candidate) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return metadata.initialize(candidate);
+            } catch (MetaStore.UnknownOutcome unknown) {
+                if (attempt == INITIALIZATION_ATTEMPTS) throw unknown;
+                DynamoMetaStore.pause(100L * attempt);
+            }
+        }
     }
 
     static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata) throws IOException {
