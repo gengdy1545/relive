@@ -20,20 +20,43 @@ final class SegmentFormat {
     /** For an invalid record {@code next} is the claimed end, or -1 when its length is unusable. */
     record Parsed(Status status, List<SortedRun.Row> rows, int next) {}
 
+    /** The encoded rows of one write request, without a record's length, row count and checksum. */
+    record Rows(byte[] bytes, int count) {}
+
     private SegmentFormat() {}
 
     static byte[] encode(Collection<SortedRun.Row> rows) { return encode(rows, MAX_PAYLOAD_BYTES); }
 
     /** One record of a write; {@code maxPayloadBytes} is the configured limit, at most the format's 8 MiB. */
-    static byte[] encode(Collection<SortedRun.Row> rows, int maxPayloadBytes) {
+    static byte[] encode(Collection<SortedRun.Row> rows, int maxPayloadBytes) { return record(List.of(rows(rows, maxPayloadBytes))); }
+
+    /** A write's rows, which alone fit one record within {@code maxPayloadBytes}. */
+    static Rows rows(Collection<SortedRun.Row> rows, int maxPayloadBytes) {
         if (rows.isEmpty() || rows.size() > MAX_ROWS) throw new IllegalArgumentException("A write requires 1..10000 rows");
         long size = 4;
         for (var row : rows) size += RowCodec.size(row);
         if (size > Math.min(maxPayloadBytes, MAX_PAYLOAD_BYTES))
             throw new IllegalArgumentException("Write exceeds the record limit of " + Math.min(maxPayloadBytes, MAX_PAYLOAD_BYTES) + " bytes");
+        var encoded = ByteBuffer.allocate((int) size - 4);
+        for (var row : rows) RowCodec.encode(row, encoded);
+        return new Rows(encoded.array(), rows.size());
+    }
+
+    /**
+     * One record holding the rows of one or more writes, each whole: a record is visible entirely or not at all, so
+     * every write it holds stays all-or-nothing. A single write's record is the same bytes as {@link #encode}.
+     */
+    static byte[] record(List<Rows> writes) {
+        long size = 4, count = 0;
+        for (var write : writes) {
+            size += write.bytes().length;
+            count += write.count();
+        }
+        if (writes.isEmpty() || count > MAX_ROWS || size > MAX_PAYLOAD_BYTES)
+            throw new IllegalArgumentException("A record holds 1..10000 rows within " + MAX_PAYLOAD_BYTES + " bytes");
         var record = ByteBuffer.allocate(OVERHEAD + (int) size);
-        record.putInt((int) size).putInt(rows.size());
-        for (var row : rows) RowCodec.encode(row, record);
+        record.putInt((int) size).putInt((int) count);
+        for (var write : writes) record.put(write.bytes());
         record.putInt(crc(record.array(), 0, record.position()));
         return record.array();
     }

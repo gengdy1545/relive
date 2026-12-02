@@ -593,20 +593,18 @@ public final class Maintenance {
 
     private Task lower(LayoutReader layouts, Shard shard, UUID storageId, HeldLease held, Layout layout) throws IOException {
         long started = System.nanoTime();
-        // Versions are immutable, so any subset of level 0 may be lowered; older runs first.
+        // Versions are immutable, so any subset of level 0 may be lowered; older runs first. The limit counts level 0
+        // only: every lowering rewrites the level-1 runs its batch overlaps, so a batch that shrank as level 1 grew would
+        // rewrite level 1 once per small batch.
         var level0 = new ArrayList<Layout.Run>();
-        var level1 = List.<Layout.Run>of();
-        long inputBytes = 0;
+        long level0Bytes = 0;
         for (var run : layout.level0()) {
-            var candidate = new ArrayList<>(level0);
-            candidate.add(run);
-            var overlapping = overlapping(layout.level1(), candidate);
-            long bytes = candidate.stream().mapToLong(Layout.Run::bytes).sum() + overlapping.stream().mapToLong(Layout.Run::bytes).sum();
-            if (!level0.isEmpty() && bytes > config.maintenance().lowerMaxInputBytes()) break;
-            level0 = candidate;
-            level1 = overlapping;
-            inputBytes = bytes;
+            if (!level0.isEmpty() && level0Bytes + run.bytes() > config.maintenance().lowerMaxInputBytes()) break;
+            level0.add(run);
+            level0Bytes += run.bytes();
         }
+        var level1 = overlapping(layout.level1(), level0);
+        long inputBytes = level0Bytes + level1.stream().mapToLong(Layout.Run::bytes).sum();
         var all = new ArrayList<>(level0);
         all.addAll(level1);
         var directory = config.cfsRoot().resolve(storageId.toString());

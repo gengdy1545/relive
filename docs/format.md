@@ -26,7 +26,7 @@ record*           int32 length L (1..8 MiB), payload (L bytes), int32 CRC32C ove
 payload           int32 row count N (1..10000), then N rows
 ```
 
-One record holds one write request; a client may configure a lower record limit (`max_record_bytes`). A segment's valid content ends at a record boundary: for an active segment, at the last complete record; for a sealed segment, exactly at the final length named in the `rotate` or `seal` event that sealed it. Bytes after the final length are not part of the segment. A READY segment holds only the magic. Record and segment identities, owners and lifetimes live in the layout, not in the file.
+One record holds the rows of one or more whole write requests of one writer, which the writer forced together; a request never spans records. A client may configure a lower record limit (`max_record_bytes`). A segment's valid content ends at a record boundary: for an active segment, at the last complete record; for a sealed segment, exactly at the final length named in the `rotate` or `seal` event that sealed it. Bytes after the final length are not part of the segment. A READY segment holds only the magic. Record and segment identities, owners and lifetimes live in the layout, not in the file.
 
 ## SST
 

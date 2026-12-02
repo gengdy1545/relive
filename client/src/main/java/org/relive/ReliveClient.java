@@ -66,8 +66,9 @@ public final class ReliveClient implements AutoCloseable {
 
     /**
      * Cumulative counters of this client. {@code timings} maps a step to a histogram of count, failed, bytes,
-     * microseconds and 32 power-of-two microsecond buckets: encode, writer_wait (for the segment's lock),
-     * append_write, append_fsync, rotation (spare wait and publication of a rotation), spare_wait, and prepare
+     * microseconds and 32 power-of-two microsecond buckets: encode, writer_wait (from asking for the writer until the
+     * write of the record holding the request began), append_write and append_fsync (per record, which may hold several
+     * requests), rotation (spare wait and publication of a rotation), spare_wait, and prepare
      * with its parts prepare_create and prepare_register. {@code reads} counts, summed over scans, the files of each
      * kind ({@code active}, {@code sealed}, {@code level0}, {@code level1}) in a query's layout ({@code layout_*}) and
      * those its descriptors leave as candidates ({@code candidate_*}); SSTs excluded by a point scan's Bloom filter
@@ -251,13 +252,14 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     /**
-     * Appends the request as one all-or-nothing record and returns once it is forced. A failed write has an
-     * unknown outcome; repeating it with the same values is safe, because a version holds one value.
+     * Appends the request's rows, all or nothing within one record that concurrent writes of this client may share, and
+     * returns once it is forced. A failed write has an unknown outcome; repeating it with the same values is safe,
+     * because a version holds one value.
      */
     public Protocol.Ack write(String shardId, Protocol.Write request) throws IOException {
         Shard shard = shard(shardId);
         Objects.requireNonNull(request, "Missing write");
-        // Encoding uses only this request's memory and runs before the writer's lock.
+        // Encoding uses only this request's memory and runs before the writer's queue.
         long started = System.nanoTime();
         var rows = new TreeMap<SortedRun.Row, SortedRun.Row>();
         for (var mutation : request.rows()) {
@@ -266,12 +268,12 @@ public final class ReliveClient implements AutoCloseable {
             if (previous != null && !Objects.equals(previous.value(), row.value()))
                 throw new Conflict("One write gives different values for a version");
         }
-        byte[] record = SegmentFormat.encode(rows.values(), config.maxRecordBytes());
+        var encoded = SegmentFormat.rows(rows.values(), config.maxRecordBytes());
         long minTs = rows.values().stream().mapToLong(SortedRun.Row::ts).min().orElseThrow();
         long maxTs = rows.values().stream().mapToLong(SortedRun.Row::ts).max().orElseThrow();
         metrics.encode.record(System.nanoTime() - started);
         // Rows are in key order, so the request's key bounds cost nothing; the writer extends its segment's by them.
-        long activation = writer(shard).append(record, rows.size(), minTs, maxTs, rows.firstKey().key(), rows.lastKey().key());
+        long activation = writer(shard).append(encoded, minTs, maxTs, rows.firstKey().key(), rows.lastKey().key());
         metrics.writes.increment();
         metrics.writtenRows.add(request.rows().size());
         return new Protocol.Ack(request.rows().size(),
@@ -284,7 +286,8 @@ public final class ReliveClient implements AutoCloseable {
         var layout = layouts(shard);
         var registration = config.reads().adaptive() ? new SegmentWriter.Registration(storageId, shard.index(), shard.id(), owner) : null;
         return writers.computeIfAbsent(shard, ignored -> new ShardWriter(directory, layout, owner, registration,
-                config.segmentBytes(), config.prepareTimeoutMillis(), IoExecutor.PREPARATION, background, metrics));
+                config.segmentBytes(), config.maxRecordBytes(), config.prepareTimeoutMillis(), IoExecutor.PREPARATION, background,
+                metrics));
     }
 
     private LayoutReader layouts(Shard shard) {

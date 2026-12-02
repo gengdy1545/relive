@@ -3,8 +3,9 @@ index: example
 shards: [default]
 publication_attempts: 12
 file_visibility_timeout_ms: 5000
-# Three independent sizes: a write request's record (at most the format's 8 MiB), the length at which a
-# segment rotates to its prepared spare, and maintenance's sst_bytes below.
+# Three independent sizes: a record, which holds one or more whole write requests forced together (at most the
+# format's 8 MiB; also the bound on writes queued behind a force), the length at which a segment rotates to its
+# prepared spare, and maintenance's sst_bytes below.
 max_record_bytes: 8388608
 segment_bytes: 16777216
 # A write waits at most this long for a spare segment that is still being created and registered.
@@ -45,6 +46,7 @@ maintenance:
   flush_read_bytes: 67108864
   lower_min_runs: 4
   lower_min_bytes: 268435456
+  # Level-0 bytes of one lowering; the level-1 runs they overlap are merged in addition, however large.
   lower_max_input_bytes: 536870912
   sst_bytes: 67108864
   checkpoint_events: 256

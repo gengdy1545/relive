@@ -158,6 +158,39 @@ public class MaintenanceTest {
 
     private UUID storageId() throws IOException { return store.catalog("demo").orElseThrow().storageId(); }
 
+    @Test public void aLoweringBatchIsBoundedByItsLevel0BytesSoLevel1IsRewrittenOncePerBatch() throws Exception {
+        var settings = settings(1, 1 << 16, 1);
+        var config = config(settings);
+        var random = new Random(11);
+        // Level 1 first, larger than the later batch.
+        var expected = write(2, 300, 0, random, config);
+        round(settings);
+        assertTrue(layout().level0().isEmpty());
+        long level1Bytes = layout().level1().stream().mapToLong(Layout.Run::bytes).sum();
+        // Then several level-0 runs from separate flushes, without lowering.
+        var later = write(2, 60, 1000, random, config);
+        later.forEach((key, versions) -> expected.computeIfAbsent(key, k -> new TreeMap<>()).putAll(versions));
+        var flushOnly = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 64 * 1024, 4, 1L << 20, 1, 1L << 40, 1L << 30,
+                1 << 16, 1_000_000, 60_000, 60_000, 0);
+        var flushed = Maintenance.runOnce(config(flushOnly), new Maintenance.Options(List.of(), temporary.getRoot().toPath(), true, false, false),
+                store, objects).get(0);
+        assertNull(flushed.failure());
+        var level0 = layout().level0();
+        long level0Bytes = level0.stream().mapToLong(Layout.Run::bytes).sum();
+        assertTrue(level0.toString(), level0.size() >= 3);
+        assertTrue(level0Bytes + " < " + level1Bytes, level0Bytes < level1Bytes);
+        // A limit that level 1 alone exceeds: every level-0 run still goes down in one batch, rewriting level 1 once.
+        var limited = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20, 1, 1L << 40, level0Bytes,
+                1 << 16, 1_000_000, 60_000, 60_000, 0);
+        int level1Runs = layout().level1().size();
+        var report = round(limited);
+        var lowers = report.tasks().stream().filter(task -> task.kind().equals("lower")).toList();
+        assertEquals(report.toString(), 1, lowers.size());
+        assertEquals(level0.size() + level1Runs, lowers.get(0).inputs());
+        assertTrue(layout().level0().isEmpty());
+        verify(config, expected, 1060);
+    }
+
     private static TreeMap<String, String> scanAll(ReliveClient reader, long ts, Protocol.Consistency consistency) throws IOException {
         var found = new TreeMap<String, String>();
         reader.stream("a", new Protocol.Read(ts, List.of(new Protocol.Scan(null, false, null, false, false, 0))),

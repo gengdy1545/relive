@@ -21,18 +21,50 @@ import java.util.concurrent.locks.ReentrantLock;
  * cannot be reported to another append, and a record follows its predecessor only after that one was durable.
  * A full or failed segment leaves the current position at once; the next append, or a background task when none
  * arrives, publishes one rotation that seals it and activates the spare, and only then appends to the spare.
+ *
+ * <p>Writes that arrive while a record is being written and forced queue up; the next record holds every queued write
+ * that fits one record, each whole, and one force acknowledges them together (group commit). One writer, the leader,
+ * appends while the others wait for their own write's outcome. The writes of a record share its outcome: all are
+ * acknowledged, all failed before the write began (nothing was written), or all have an unknown outcome; records
+ * acknowledged earlier are unaffected. The queue holds at most {@code max_record_bytes} of encoded rows beyond the
+ * record being written.
  */
 final class ShardWriter {
     private static final long RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+    /** One write waiting for, or holding, its record's outcome. Guarded by {@link #queue}'s monitor. */
+    private static final class Pending {
+        final SegmentFormat.Rows rows;
+        final long minTs, maxTs, asked, rotationsBefore;
+        final String lower, upper;
+        boolean done;
+        long activation;
+        Exception failure;
+
+        Pending(SegmentFormat.Rows rows, long minTs, long maxTs, String lower, String upper, long asked, long rotationsBefore) {
+            this.rows = rows;
+            this.minTs = minTs;
+            this.maxTs = maxTs;
+            this.lower = lower;
+            this.upper = upper;
+            this.asked = asked;
+            this.rotationsBefore = rotationsBefore;
+        }
+    }
 
     private final Path directory;
     private final LayoutReader layouts;
     private final String owner;
     private final SegmentWriter.Registration registration;
     private final long segmentBytes, prepareTimeoutNanos;
+    private final int maxRecordBytes;
     private final Executor preparation, background;
     private final ClientMetrics metrics;
     private final ReentrantLock lock = new ReentrantLock(true);
+    /** Writes not yet taken into a record, in arrival order; its monitor also guards their outcomes and the leader role. */
+    private final java.util.ArrayDeque<Pending> queue = new java.util.ArrayDeque<>();
+    private long queuedBytes;
+    private boolean leading;
     /** Rotations completed by this writer; a waiter that sees it change waited behind a rotation. */
     private volatile long rotationCount;
     // Guarded by lock.
@@ -49,17 +81,22 @@ final class ShardWriter {
 
     ShardWriter(Path directory, LayoutReader layouts, String owner, long segmentBytes, long prepareTimeoutMillis,
                 Executor preparation, Executor background, ClientMetrics metrics) {
-        this(directory, layouts, owner, null, segmentBytes, prepareTimeoutMillis, preparation, background, metrics);
+        this(directory, layouts, owner, null, segmentBytes, SegmentFormat.MAX_PAYLOAD_BYTES, prepareTimeoutMillis,
+                preparation, background, metrics);
     }
 
-    /** With a registration, readers in this process take this writer's durable ends; see {@link LocalSegments}. */
+    /**
+     * With a registration, readers in this process take this writer's durable ends; see {@link LocalSegments}. A record
+     * holds at most {@code maxRecordBytes} of payload.
+     */
     ShardWriter(Path directory, LayoutReader layouts, String owner, SegmentWriter.Registration registration, long segmentBytes,
-                long prepareTimeoutMillis, Executor preparation, Executor background, ClientMetrics metrics) {
+                int maxRecordBytes, long prepareTimeoutMillis, Executor preparation, Executor background, ClientMetrics metrics) {
         this.directory = directory;
         this.layouts = layouts;
         this.owner = owner;
         this.registration = registration;
         this.segmentBytes = segmentBytes;
+        this.maxRecordBytes = Math.min(maxRecordBytes, SegmentFormat.MAX_PAYLOAD_BYTES);
         this.prepareTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(prepareTimeoutMillis);
         this.preparation = preparation;
         this.background = background;
@@ -67,42 +104,150 @@ final class ShardWriter {
     }
 
     /**
-     * Appends and forces one record and returns the generation of the confirmed rotation that activated the segment
-     * holding it. A failure before the write began, such as an unavailable rotation, wrote nothing; a failure after it
-     * began leaves the outcome unknown and retires the segment.
+     * Appends and forces the write's rows, possibly in one record with concurrent writes, and returns the generation of
+     * the confirmed rotation that activated the segment holding them. A failure before the record's write began, such as
+     * an unavailable rotation, wrote nothing; a failure after it began leaves the outcome unknown and retires the segment.
      */
-    long append(byte[] record, long rows, long minTs, long maxTs, String lower, String upper) throws IOException {
-        long asked = System.nanoTime();
-        long rotationsBefore = rotationCount;
+    long append(SegmentFormat.Rows rows, long minTs, long maxTs, String lower, String upper) throws IOException {
+        var write = new Pending(rows, minTs, maxTs, lower, upper, System.nanoTime(), rotationCount);
+        boolean interrupted = false, leader;
+        synchronized (queue) {
+            // Nothing is queued yet, so an interrupt here leaves nothing written.
+            while (queuedBytes > 0 && queuedBytes + rows.bytes().length > maxRecordBytes) {
+                try { queue.wait(); }
+                catch (InterruptedException interrupt) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for the writer; nothing was written", interrupt);
+                }
+            }
+            queue.addLast(write);
+            queuedBytes += rows.bytes().length;
+            queue.notifyAll();
+            // A queued write is taken by whichever writer leads; its caller waits for the outcome, not interruptibly.
+            while (!write.done && leading) {
+                try { queue.wait(); }
+                catch (InterruptedException interrupt) { interrupted = true; }
+            }
+            leader = !write.done;
+            if (leader) leading = true;
+        }
+        if (leader) lead(write);
+        if (interrupted) Thread.currentThread().interrupt();
+        if (write.failure instanceof RuntimeException unchecked) throw unchecked;
+        if (write.failure != null) throw (IOException) write.failure;
+        return write.activation;
+    }
+
+    /** Writes records of queued writes, oldest first, until {@code own} has its outcome; then hands the role on. */
+    private void lead(Pending own) {
         lock.lock();
-        boolean rotating = false;
         try {
-            long acquired = System.nanoTime();
-            metrics.writerWait.record(acquired - asked);
+            while (true) {
+                List<Pending> group;
+                synchronized (queue) {
+                    if (own.done) break;
+                    group = takeGroup();
+                }
+                write(group);
+            }
+        } finally {
+            lock.unlock();
+            synchronized (queue) {
+                leading = false;
+                queue.notifyAll();
+            }
+        }
+    }
+
+    /** Under {@link #queue}: the oldest queued writes that fit one record; the writer never waits for more to arrive. */
+    private List<Pending> takeGroup() {
+        var group = new ArrayList<Pending>();
+        long rows = 0, bytes = 4;
+        for (var write = queue.peekFirst(); write != null; write = queue.peekFirst()) {
+            if (!group.isEmpty() && (rows + write.rows.count() > SegmentFormat.MAX_ROWS
+                    || bytes + write.rows.bytes().length > maxRecordBytes)) break;
+            group.add(queue.pollFirst());
+            rows += write.rows.count();
+            bytes += write.rows.bytes().length;
+            queuedBytes -= write.rows.bytes().length;
+        }
+        queue.notifyAll();
+        return group;
+    }
+
+    /** Under the lock: appends and forces one record of the group's writes and gives each its outcome. */
+    private void write(List<Pending> group) {
+        long started = System.nanoTime();
+        for (var write : group) metrics.writerWait.record(started - write.asked);
+        boolean rotating = false;
+        Exception failure = null;
+        long activation = -1;
+        try {
             if (closed) throw new IOException("Index client is closed");
             if (current == null) {
                 rotating = true;
                 rotate();
             }
             var segment = current;
+            var parts = new ArrayList<SegmentFormat.Rows>(group.size());
+            long rows = 0, minTs = Long.MAX_VALUE, maxTs = Long.MIN_VALUE;
+            String lower = null, upper = null;
+            for (var write : group) {
+                parts.add(write.rows);
+                rows += write.rows.count();
+                minTs = Math.min(minTs, write.minTs);
+                maxTs = Math.max(maxTs, write.maxTs);
+                if (lower == null || write.lower.compareTo(lower) < 0) lower = write.lower;
+                if (upper == null || write.upper.compareTo(upper) > 0) upper = write.upper;
+            }
+            byte[] record = SegmentFormat.record(parts);
             try {
                 segment.append(record, rows, minTs, maxTs, lower, upper, metrics);
             } catch (IOException | RuntimeException error) {
                 leave();
-                throw new IOException("Write outcome unknown; retry the same rows", error);
+                throw new UnknownOutcome(error);
             }
             metrics.appendedBytes.add(record.length);
-            long activation = segment.activation();
+            activation = segment.activation();
             if (segment.durable() >= segmentBytes) leave();
             else collectSpare();
-            long done = System.nanoTime();
-            // Requests that performed a rotation, that waited behind one, and the others are reported apart.
-            (rotating ? metrics.appendRotating : rotationCount != rotationsBefore ? metrics.appendBehindRotation
-                    : metrics.appendNormal).record(done - asked);
-            return activation;
-        } finally {
-            lock.unlock();
+        } catch (IOException | RuntimeException error) {
+            failure = error;
+        } catch (Error error) {
+            // The record may or may not have been written; its writers learn an unknown outcome, the leader the error.
+            finish(group, new UnknownOutcome(error), rotating);
+            throw error;
         }
+        finish(group, failure, activation, rotating);
+    }
+
+    private void finish(List<Pending> group, Exception failure, boolean rotating) { finish(group, failure, -1, rotating); }
+
+    private void finish(List<Pending> group, Exception failure, long activation, boolean rotating) {
+        long done = System.nanoTime();
+        synchronized (queue) {
+            for (var write : group) {
+                write.activation = activation;
+                write.failure = copy(failure);
+                write.done = true;
+                // Requests that performed a rotation, that waited behind one, and the others are reported apart.
+                (rotating ? metrics.appendRotating : rotationCount != write.rotationsBefore ? metrics.appendBehindRotation
+                        : metrics.appendNormal).record(done - write.asked);
+            }
+            queue.notifyAll();
+        }
+    }
+
+    /** Each caller gets its own checked exception with the shared cause; an unchecked one is passed on as it is. */
+    private static Exception copy(Exception failure) {
+        if (failure == null || failure instanceof RuntimeException) return failure;
+        if (failure instanceof UnknownOutcome) return new IOException("Write outcome unknown; retry the same rows", failure.getCause());
+        return new IOException(failure.getMessage(), failure.getCause() == null ? failure : failure.getCause());
+    }
+
+    /** A record's write or force failed after it began. */
+    private static final class UnknownOutcome extends IOException {
+        UnknownOutcome(Throwable cause) { super(cause); }
     }
 
     /** The current segment takes no more appends; the request that filled it does not wait for its rotation. */
