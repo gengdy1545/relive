@@ -1,0 +1,119 @@
+# Architecture
+
+Relive is an embedded, versioned ordered index. Clients share a DynamoDB metadata table, an NFSv4 filesystem for segments and level-0 SSTs, and object storage for level-1 SSTs. A separate maintenance job runs one round per invocation.
+
+```mermaid
+flowchart LR
+    C[Embedded clients] -->|append + fsync| S[(NFS: segments and L0 SSTs)]
+    C <-->|layout events| D[(DynamoDB)]
+    C -->|range reads| O[(Object storage: L1 SSTs)]
+    M[Maintenance job] -->|flush| S
+    M -->|lower| O
+    M <-->|lease and publication| D
+```
+
+Data moves through `active segment → sealed segment → L0 SST → L1 SST`. An active segment is queryable as soon as its writes are acknowledged.
+
+## Data model
+
+The caller routes operations to a shard named in the index catalog. Each entry is `(key, ts, value)`. A read at `ts` selects the newest version at or below `ts` for each key and omits tombstones. Keys and values are opaque bytes, carried as lowercase hex by the API. Timestamps, transaction outcomes and safe read points belong to the caller.
+
+Each `(key, ts)` must have one value. Repeated copies are deduplicated. Conflicting values within a request are rejected immediately; conflicts across requests fail reads and maintenance when encountered. `bind` records an input identity once in the catalog and rejects a different one.
+
+Concurrent initialization publishes one catalog with a conditional write. Each initializer first creates its own storage directory and the shard heads. Losing initializers remove their empty directories. An initializer whose publication remains uncertain retains its directory and fails, because a delayed publication may still reference it.
+
+## Layout
+
+A shard's layout is a contiguous log of immutable events. Its generation is the number of events applied. Checkpoints contain complete layouts.
+
+| State | Meaning | Read behavior |
+| --- | --- | --- |
+| READY | Created, forced and registered; not activated in this layout | Read as growing unless timing proves it cannot contain a prior acknowledged write |
+| ACTIVE | Its writer may append | Validated prefix plus a fresh tail |
+| SEALED | Final length and statistics fixed | Read only through the final length |
+
+`ready` registers a segment. `rotate` seals a writer's old segment and activates its spare atomically. `seal` closes segments without activating a replacement. `flush` replaces sealed segments with L0 SSTs; `lower` replaces L0 and overlapping L1 SSTs with disjoint L1 SSTs. Replaced files remain readable.
+
+Publication conditionally advances the head and inserts the event and its unique marker in one DynamoDB transaction. Retries reuse the event identity. Publishers check the current layout before appending; readers validate each event while applying it. Ordinary segment appends do not access metadata. See [storage format](format.md) for field and lifecycle constraints.
+
+## Write
+
+Each client has one active segment and one prepared spare per writable shard. Concurrent requests queue behind a single writer. The writer groups whole requests into one record, writes it and forces it before starting another record. A record holds at most 10,000 rows and `max_record_bytes` of payload. The queue is also bounded by `max_record_bytes` of encoded rows beyond the record being written.
+
+After a successful force, the writer publishes its durable end to readers in the same process and acknowledges every request in the record. A failed append or force retires the segment without advancing that end. The record's requests share an unknown outcome; previously acknowledged records remain valid. A failure before appending writes nothing. Retrying the same values is safe.
+
+Opening a writable client starts spare preparation for every shard. Preparation creates and forces the segment and directory, then registers READY. Activation waits **5,200 ms after confirmation**, measured on the writer's monotonic clock. Wall-clock event timestamps do not establish eligibility. The first write also waits; `openReader` creates no writers and rejects writes.
+
+A complete record reaching `segment_rows` or `segment_bytes` triggers rotation. Requests never split across records or segments. The filling request returns after its force; the next request or a background task seals the old segment and activates the spare. An uncertain rotation retains its event identity and spare until confirmed. An uncertain READY registration is resolved and empty-sealed before another spare is created. Closing seals the client's remaining segments.
+
+Defaults and limits live in [client.yaml](../config/client.yaml). `prepare_timeout_ms` covers preparation and eligibility waiting and must exceed 6,200 ms. The byte threshold allows one complete record of overrun while keeping the file within the maintenance reader's 1,073,741,823-byte limit.
+
+## Read
+
+Every read includes writes acknowledged before the call when selecting versions at its requested timestamp. Concurrent writes may be visible. The reader selects one complete layout no older than **5,000 ms**, then samples the tails of its growing candidates after the call began.
+
+Clients sharing a metadata location, index, storage identity and shard share one process-local layout cache. Age starts when the authoritative head observation starts, not when its events arrive. A directly successful conditional append can establish a new observation; resolving an event marker cannot. Refresh applies all events through the observed head, loading a checkpoint when necessary, before replacing the cached layout. Running queries retain their selected layout.
+
+An absent or expired layout requires a successful refresh. A young layout remains usable during a background refresh failure. Renewal runs every 2.5 seconds with ±20% jitter and is also requested by reads past half the age limit. Closing the last client stops renewal. `layout_cache_bytes` bounds installed layouts; idle entries are evicted and rebuilt on demand.
+
+A READY segment can skip its tail only when:
+
+- its layout observation started at or after the query; or
+- a previously installed observation omitted the segment less than 5,000 ms ago.
+
+The second bound is retained when the registration is first discovered through incremental events. Cold loads and newly discovered checkpoint entries have no such evidence. Renewal does not extend an existing absence bound. An earlier empty tail never justifies skipping a later one.
+
+### Visibility assumptions
+
+If READY is absent from an admissible layout, its registration followed that layout's observation. The writer's 5.2-second wait prevents it from acknowledging data before a reader selects a layout at most 5 seconds old. With monotonic clock rates within ±1,000 ppm, the shortest writer wait exceeds the longest reader cache lifetime by more than 189 ms. Host suspension is outside this guarantee. These bounds are fixed by the implementation; clients of an index must use the same build.
+
+NFS must serve reads issued after a successful force with the forced data. Tail reads use these paths:
+
+| Writer | Bound and I/O |
+| --- | --- |
+| Same process | Published durable end; page-cache reads |
+| Another process | Uncached read from the decoded end to the server's end of file |
+| Another process sharing the NFS client cache, with `same_mount: page_cache` | Cached size sampled after query start; page-cache reads |
+
+The optional same-mount path requires the native library and matching host boot ID and mount device. It is disabled by default: device reuse after remount can invalidate the shared-cache assumption. The same hostname or export is insufficient; `nosharecache` mounts do not share it. Other readers use uncached I/O.
+
+The bundled Linux native library performs exact uncached reads. Without it, Java direct reads align to the mount's block size; `bsize=4096` avoids large aligned requests on NFS. `tail_reads: uncached` selects aligned direct reads for all segments and disables local durable-end registration.
+
+### Validation and failures
+
+Each query retains its own prefix bound even if another query decodes later rows. An incomplete or torn final record is retried from its start. A valid successor proves that a preceding record was forced: invalid bytes are reread uncached once, then reported as corruption. Every record within a local durable end or sealed final length must be valid. Bytes after a seal are excluded, including from an already cached view.
+
+A remote reader can observe complete bytes from a write whose force failed until it learns the seal. This is part of that write's unknown outcome. Missing sources, corruption, conflicting versions and exceeding `query_max_ms` fail the read. Rows streamed before failure are not a successful result.
+
+### File pruning
+
+READY and ACTIVE segments have no pruning statistics. Sealed segments and SSTs are selected by key bounds and minimum timestamp; oversized segment keys leave the corresponding bound explicitly null. Point reads also use SST Bloom filters and maximum timestamps. Each layout owns its derived file index: interval lookups for overlapping sealed segments and L0 files, binary search for disjoint L1 files.
+
+Readers check file statistics as files are opened or decoded; flush checks every input statistic. A mismatch fails the operation. A wrong descriptor that excludes a file cannot be detected by the read that skipped it.
+
+Clients share a byte-bounded cache of open files, decoded segment prefixes and SST blocks. Idle sealed segments and SSTs are evicted before growing segments. Query pins can exceed the budget; process statistics report the excess. Evicted segments are decoded again from their headers.
+
+## Maintenance
+
+Each round acquires a shard lease and runs bounded tasks until no work remains or its runtime limit is reached:
+
+| Task | Behavior |
+| --- | --- |
+| Flush | Validate, decode and sort sealed segments; merge into L0 SSTs; publish replacements |
+| Lower | Merge selected L0 runs with all overlapping L1 runs; upload outputs; publish replacements |
+| Checkpoint | Write complete layout pages, then update the head to reference them |
+| Retirement | Record replaced files after publication is confirmed |
+| Collection plan | Report retired, in-progress and orphan files without deleting them |
+
+Flush bounds input bytes and concurrent reads. Lower bounds selected L0 bytes; overlapping L1 input is additional and can grow with the index. Outputs split only between keys, retaining every version and tombstone. A single key can exceed `sst_bytes`. L1 runs remain disjoint; separate flushes may produce overlapping L0 runs.
+
+The lease is renewed during execution, and each publication checks its token. A worker that loses the lease cannot publish. Outputs become visible only through a successful publication; failed rounds may leave unreferenced files.
+
+Collection plans apply `retired_grace_ms > 5000 + query_max_ms + clock_skew_ms` and current-layout checks to recorded retirements. Missing retirement records are backfilled with the observation time. Orphans are reported but never eligible. Plans are diagnostic reports, not authorization to delete: Relive reclaims no files, objects, metadata or history.
+
+## Operational limits
+
+- Unsealed segments of failed writers remain readable but cannot be flushed or taken over. Maintenance reports stale READY and ACTIVE segments.
+- Each record requires a shared-filesystem force. Queueing, preparation, eligibility waits and metadata publication contribute to write latency.
+- Each growing segment from another process adds tail I/O unless a READY timing check excludes it. Random keys reduce file-range pruning and can make each lower rewrite most of L1.
+- The caller owns transaction coordination and safe timestamps. Relive does not derive a commit watermark from observed data.

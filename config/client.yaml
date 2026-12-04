@@ -1,0 +1,68 @@
+cfs_root: /mnt/cfs/relive
+index: example
+shards: [default]
+publication_attempts: 12
+file_visibility_timeout_ms: 5000
+# A record holds one or more whole write requests forced together (at most the format's 8 MiB).
+# It also bounds writes queued behind a force. Segments rotate after a complete record reaches either threshold;
+# a request's duplicate versions count once. A segment may exceed either threshold by less than one whole record.
+max_record_bytes: 8388608
+segment_rows: 1200000
+# Byte threshold; one complete record may overrun it. The file must still fit the maintenance reader's limit.
+segment_bytes: 268435456
+# Total wait for creating/registering a spare and its 5200 ms post-confirmation wait before activation.
+# Must exceed 6200 ms, leaving more than 1000 ms for preparation; the first segment also waits.
+prepare_timeout_ms: 30000
+# Shared by every client in a process (the largest value among them): open files, decoded segment prefixes and
+# SST blocks. Query pins can exceed the budget.
+read_cache_bytes: 536870912
+# A scan moving through consecutive SST blocks fetches up to this many bytes of them with one read.
+read_ahead_bytes: 262144
+metastore:
+  backend: dynamodb
+  endpoint: http://127.0.0.1:8000
+  region: us-east-1
+  table: relive_metadata
+  namespace: dev
+  access_key_env: RELIVE_METADATA_ACCESS_KEY
+  secret_key_env: RELIVE_METADATA_SECRET_KEY
+  request_timeout_ms: 2000
+  retries: 2
+# Level-1 SSTs; required once maintenance lowers data and by every reader afterwards.
+object_store:
+  endpoint: https://cos-internal.ap-guangzhou.tencentcos.cn
+  region: ap-guangzhou
+  bucket: example-bucket-1250000000
+  prefix: relive
+  addressing: virtual_hosted
+  access_key_env: COS_SECRET_ID
+  secret_key_env: COS_SECRET_KEY
+# One maintenance round; read by the maintenance job only.
+maintenance:
+  flush_min_segments: 4
+  flush_min_bytes: 67108864
+  flush_max_wait_ms: 60000
+  # A flush holds its input's decoded rows; it reads this many files and writes this many SSTs at once,
+  # with at most flush_read_bytes of undecoded input in memory.
+  flush_max_input_bytes: 67108864
+  flush_concurrency: 4
+  flush_read_bytes: 67108864
+  lower_min_runs: 4
+  lower_min_bytes: 268435456
+  # Level-0 bytes of one lowering; the level-1 runs they overlap are merged in addition, however large.
+  lower_max_input_bytes: 536870912
+  sst_bytes: 67108864
+  checkpoint_events: 256
+  max_runtime_ms: 600000
+  lease_ms: 60000
+  stale_segment_ms: 3600000
+# Reads include every write acknowledged before the query began. Layouts are shared within the process and
+# expire 5000 ms after their authoritative observation began. Refresh runs every 2500 ms with +/-20% jitter;
+# reads past half the maximum age also request renewal. Missing or expired layouts require successful refresh.
+# READY and ACTIVE candidates use the same strong tail reads. Host suspend is outside the clock-rate assumption.
+# reads:
+#   tail_reads: adaptive          # adaptive: a local writer's durable end, else exact uncached reads; uncached: aligned O_DIRECT for all
+#   same_mount: direct            # page_cache: page cache and cached size for writers in other processes on this superblock
+#   query_max_ms: 600000          # Q: a read that ends later fails
+#   retired_grace_ms: 900000      # G: replaced files stay this long; must exceed 5000 ms + Q + clock_skew_ms
+#   clock_skew_ms: 5000           # ε
