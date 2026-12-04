@@ -11,8 +11,25 @@ import java.util.UUID;
  * with checkpoints and a maintenance lease. Clients and maintainers coordinate only through it.
  */
 public interface MetaStore extends AutoCloseable {
-    /** The storage layout this code reads and writes; a catalog of any other format is rejected. */
-    int FORMAT = 3;
+    /** Index-wide maximum age of a complete layout, measured from its authoritative observation, in milliseconds. */
+    long LAYOUT_MAX_AGE_MS = 5000;
+
+    /**
+     * Confirmed READY registrations wait this long before activation. With monotonic clock rates within +/-1000 ppm,
+     * 5200 / 1.001 - 5000 / 0.999 > 189 ms separates the shortest writer wait from the longest reader cache lifetime.
+     * Host suspend is outside this bound. These settings are fixed for the index implementation, not configurable.
+     */
+    long READY_WAIT_MS = 5200;
+
+    /**
+     * A landed event. {@code direct} means this call's conditional transaction succeeded; a marker-confirmed result
+     * establishes the event's generation but says nothing about the head when this call began.
+     */
+    record AppendResult(long generation, boolean direct) {
+        public AppendResult {
+            if (generation < 1) throw new IllegalArgumentException("Invalid appended generation");
+        }
+    }
 
     record IndexCatalog(String index, UUID storageId, List<String> shards) {
         public IndexCatalog {
@@ -125,11 +142,12 @@ public interface MetaStore extends AutoCloseable {
 
     /**
      * Appends one event as generation {@code expected + 1}, atomically with the head and with a marker of the
-     * event's id, so an event is in the log at most once however often it is retried. Returns the event's generation,
-     * also when it was already appended, or empty when the head moved without it. A non-null guard makes the append
+     * event's id, so an event is in the log at most once however often it is retried. Returns the event's generation
+     * and whether this call directly committed it, or empty when the head moved without it. A result found by its marker
+     * is never direct, even if this call might have committed it. A non-null guard makes the append
      * conditional on that lease; losing it throws {@link LeaseLost}. An unknown outcome throws {@link IOException}.
      */
-    OptionalLong append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException;
+    Optional<AppendResult> append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException;
 
     /** The generation at which an event was appended, or empty. */
     OptionalLong find(Shard shard, UUID eventId) throws IOException;

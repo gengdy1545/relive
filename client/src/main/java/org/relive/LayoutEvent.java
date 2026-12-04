@@ -19,7 +19,7 @@ sealed interface LayoutEvent permits LayoutEvent.Ready, LayoutEvent.Rotate, Layo
      * {@link Layout.Segment} for their meaning; an empty segment has no key bounds.
      */
     record Sealed(UUID segment, long length, long rows, long minTs, long maxTs,
-                  @Protocol.Optional String lower, @Protocol.Optional String upper) {
+                  String lower, String upper) {
         public Sealed {
             if (segment == null || length < SegmentFormat.HEADER_BYTES || rows < 0 || minTs < 0 || maxTs < minTs
                     || rows == 0 && (length != SegmentFormat.HEADER_BYTES || minTs != 0 || maxTs != 0 || lower != null || upper != null))
@@ -31,7 +31,7 @@ sealed interface LayoutEvent permits LayoutEvent.Ready, LayoutEvent.Rotate, Layo
         static Sealed empty(UUID segment) { return new Sealed(segment, SegmentFormat.HEADER_BYTES, 0, 0, 0, null, null); }
     }
 
-    /** A created and forced segment file joins the layout as READY; readers skip it until it is activated. */
+    /** A created and forced segment file joins the layout as READY; cached readers may need its growing tail. */
     record Ready(UUID id, UUID segment, String owner, long at) implements LayoutEvent {}
 
     /**

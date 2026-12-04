@@ -11,7 +11,6 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -41,14 +40,13 @@ public class WriteGroupTest {
     }
 
     @After public void close() {
-        SegmentWriter.forceHook = null;
         pool.shutdownNow();
     }
 
     private ReliveClientConfig config(long segmentBytes, int maxRecordBytes) {
         var database = new ReliveClientConfig.Database("dynamodb", "unused", "ns", URI.create("http://127.0.0.1:1"), "us-east-1", null, null, null, 2000, 2);
         return new ReliveClientConfig(temporary.getRoot().toPath(), "demo", List.of("a"), database, 12, 500,
-                maxRecordBytes, segmentBytes, 30_000, 64 << 20, 256 * 1024, null, ReliveClientConfig.Maintenance.DEFAULTS);
+                maxRecordBytes, segmentBytes, ReliveClientConfig.DEFAULT_SEGMENT_ROWS, 30_000, 64 << 20, 256 * 1024, null, ReliveClientConfig.Maintenance.DEFAULTS);
     }
 
     private static String key(int number) { return String.format(java.util.Locale.ROOT, "%08x", number); }
@@ -95,34 +93,33 @@ public class WriteGroupTest {
     }
 
     /** Holds the first force until released, so later writes queue behind it. */
-    private static CountDownLatch holdFirstForce() {
+    private static CountDownLatch holdFirstForce(ReliveClient client) {
         var release = new CountDownLatch(1);
         var forces = new AtomicInteger();
-        SegmentWriter.forceHook = segment -> {
+        ForceChannel.beforeForce(client, "a", () -> {
             if (forces.getAndIncrement() == 0) {
                 try { release.await(10, TimeUnit.SECONDS); }
                 catch (InterruptedException interrupted) { throw new IOException(interrupted); }
             }
-        };
+        });
         return release;
     }
 
     private Future<Protocol.Ack> submit(ReliveClient client, Protocol.Write write) {
         return pool.submit((Callable<Protocol.Ack>) () -> client.write("a", write));
     }
-
     @Test public void writesQueuedBehindAForceShareTheNextRecordAndStayWhole() throws Exception {
         try (var client = ReliveClient.openExisting(config(1 << 20, SegmentFormat.MAX_PAYLOAD_BYTES), store)) {
             client.write("a", write(0, 1)); // activates the segment
-            var release = holdFirstForce();
+            var release = holdFirstForce(client);
             var first = submit(client, write(100, 2));
             Thread.sleep(200);
             var queued = new ArrayList<Future<Protocol.Ack>>();
             for (int w = 0; w < 6; w++) queued.add(submit(client, write(1000 + 100 * w, 3)));
             Thread.sleep(500);
             release.countDown();
-            long activation = first.get(10, TimeUnit.SECONDS).dependency().generation();
-            for (var write : queued) assertEquals(activation, write.get(10, TimeUnit.SECONDS).dependency().generation());
+            assertEquals(2, first.get(10, TimeUnit.SECONDS).rows());
+            for (var write : queued) assertEquals(3, write.get(10, TimeUnit.SECONDS).rows());
             var found = read(client);
             assertEquals(1 + 2 + 6 * 3, found.size());
             var stats = client.stats();
@@ -159,13 +156,13 @@ public class WriteGroupTest {
             var release = new CountDownLatch(1);
             var forces = new AtomicInteger();
             // The held record is acknowledged; the record of the writes queued behind it fails its force.
-            SegmentWriter.forceHook = segment -> {
+            ForceChannel.beforeForce(client, "a", () -> {
                 int force = forces.getAndIncrement();
                 if (force == 0) {
                     try { release.await(10, TimeUnit.SECONDS); }
                     catch (InterruptedException interrupted) { throw new IOException(interrupted); }
                 } else if (force == 1) throw new IOException("injected force failure");
-            };
+            });
             var held = submit(client, write(100, 2));
             Thread.sleep(200);
             for (int w = 0; w < 4; w++) queued.add(submit(client, write(1000 + 100 * w, 3)));
@@ -176,8 +173,7 @@ public class WriteGroupTest {
                 var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
                 assertTrue(failure.getCause().getMessage(), failure.getCause().getMessage().contains("Write outcome unknown; retry the same rows"));
             }
-            SegmentWriter.forceHook = null;
-            // The next write goes to a new segment; the failed one is sealed after the two acknowledged records.
+                // The next write goes to a new segment; the failed one is sealed after the two acknowledged records.
             client.write("a", write(5000, 1));
         }
         var layout = layout();
@@ -200,7 +196,7 @@ public class WriteGroupTest {
         };
         try (var client = ReliveClient.openExisting(small, store)) {
             client.write("a", write(0, 1));
-            var release = holdFirstForce();
+            var release = holdFirstForce(client);
             // This write fills the segment, so the writes queued behind its force need a rotation, which fails.
             var filling = new ArrayList<Protocol.Mutation>();
             for (int i = 0; i < 80; i++) filling.add(new Protocol.Mutation(key(100 + i), 3, "ab".repeat(1000)));
@@ -232,7 +228,7 @@ public class WriteGroupTest {
         var limited = config(16 << 20, 64 * 1024);
         try (var client = ReliveClient.openExisting(limited, store)) {
             client.write("a", write(0, 1));
-            var release = holdFirstForce();
+            var release = holdFirstForce(client);
             var held = submit(client, write(100, 1));
             Thread.sleep(200);
             var queued = new ArrayList<Future<Protocol.Ack>>();
@@ -269,7 +265,7 @@ public class WriteGroupTest {
     @Test public void conflictingWritesInOneRecordFailReadsAsInSeparateRecords() throws Exception {
         try (var client = ReliveClient.openExisting(config(1 << 20, SegmentFormat.MAX_PAYLOAD_BYTES), store)) {
             client.write("a", write(0, 1));
-            var release = holdFirstForce();
+            var release = holdFirstForce(client);
             var held = submit(client, write(100, 1));
             Thread.sleep(200);
             var same = submit(client, new Protocol.Write(List.of(new Protocol.Mutation(key(7), 5, "aa"))));
@@ -281,7 +277,7 @@ public class WriteGroupTest {
             replay.get(10, TimeUnit.SECONDS);
             // Identical copies in one record are one version.
             assertEquals(Map.of(key(0), 3L, key(100), 3L, key(7), 5L), read(client));
-            var conflicting = holdFirstForce();
+            var conflicting = holdFirstForce(client);
             var held2 = submit(client, write(200, 1));
             Thread.sleep(200);
             var a = submit(client, new Protocol.Write(List.of(new Protocol.Mutation(key(8), 5, "aa"))));

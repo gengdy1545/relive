@@ -5,7 +5,6 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.relive.MetaStore.IndexCatalog;
-import org.relive.MetaStore.Lease;
 import org.relive.MetaStore.Shard;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
@@ -25,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
@@ -63,15 +63,18 @@ public class ReliveClientIT {
         }
         shard = new Shard(config.index(), "a");
     }
+    private static LayoutEvent.Ready register() {
+        return new LayoutEvent.Ready(UUID.randomUUID(), UUID.randomUUID(), "it", System.currentTimeMillis());
+    }
 
     @Test public void appendsAreContiguousContendedAndResolvedByIdentity() throws Exception {
         try (var first = store(); var second = store()) {
             var head = first.head(shard);
             assertEquals(0, head.generation());
             var register = register();
-            assertEquals(OptionalLong.of(1), first.append(shard, 0, register, null));
-            assertEquals(OptionalLong.empty(), second.append(shard, 0, register(), null));
-            assertEquals("a repeated publication resolves to its existing event", OptionalLong.of(1),
+            assertEquals(Optional.of(new MetaStore.AppendResult(1, true)), first.append(shard, 0, register, null));
+            assertEquals(Optional.empty(), second.append(shard, 0, register(), null));
+            assertEquals("a repeated publication resolves to its existing event", Optional.of(new MetaStore.AppendResult(1, false)),
                     second.append(shard, 0, register, null));
             assertEquals(1, first.head(shard).generation());
             assertEquals(List.of(register), first.events(shard, 0, 1));
@@ -80,7 +83,7 @@ public class ReliveClientIT {
             // A late landing cannot be duplicated: the outcome is unknown only until the event is found.
             var timeout = new AppendTimeout(true);
             try (var flaky = intercepted(timeout)) {
-                assertEquals(OptionalLong.of(2), flaky.append(shard, 1, register(), null));
+                assertEquals(Optional.of(new MetaStore.AppendResult(2, false)), flaky.append(shard, 1, register(), null));
             }
             var lost = register();
             try (var flaky = intercepted(new AppendTimeout(false))) {
@@ -88,17 +91,13 @@ public class ReliveClientIT {
                 assertTrue(failure.getMessage().contains("outcome unavailable"));
             }
             assertEquals(OptionalLong.empty(), first.find(shard, lost.id()));
-            assertEquals(OptionalLong.of(3), first.append(shard, 2, lost, null));
+            assertEquals(Optional.of(new MetaStore.AppendResult(3, true)), first.append(shard, 2, lost, null));
             assertEquals(OptionalLong.of(3), first.find(shard, lost.id()));
             // A retry of a landed event at a later head reports its original generation instead of appending again.
             first.append(shard, 3, register(), null).orElseThrow();
-            assertEquals(OptionalLong.of(3), second.append(shard, 4, lost, null));
+            assertEquals(Optional.of(new MetaStore.AppendResult(3, false)), second.append(shard, 4, lost, null));
             assertEquals(4, first.head(shard).generation());
         }
-    }
-
-    private static LayoutEvent.Ready register() {
-        return new LayoutEvent.Ready(UUID.randomUUID(), UUID.randomUUID(), "it", System.currentTimeMillis());
     }
 
     @Test public void maintenanceLeasesFencePublication() throws Exception {
@@ -106,14 +105,14 @@ public class ReliveClientIT {
             var lease = store.acquire(shard, "one", 60_000).orElseThrow();
             assertTrue(other.acquire(shard, "two", 60_000).isEmpty());
             assertTrue(store.renew(lease, 60_000));
-            assertEquals(OptionalLong.of(1), store.append(shard, 0, register(), lease));
+            assertEquals(Optional.of(new MetaStore.AppendResult(1, true)), store.append(shard, 0, register(), lease));
             // An expired holder loses the token to its successor; its late publication is rejected.
             store.release(lease);
             var successor = other.acquire(shard, "two", 60_000).orElseThrow();
             assertTrue(successor.token() > lease.token());
             assertFalse(store.renew(lease, 60_000));
             assertThrows(MetaStore.LeaseLost.class, () -> store.append(shard, 1, register(), lease));
-            assertEquals(OptionalLong.of(2), other.append(shard, 1, register(), successor));
+            assertEquals(Optional.of(new MetaStore.AppendResult(2, true)), other.append(shard, 1, register(), successor));
             other.release(successor);
             store.release(lease);
             assertTrue(store.acquire(shard, "three", 1).isPresent());
@@ -156,24 +155,10 @@ public class ReliveClientIT {
         }
     }
 
-    @Test public void initializationIsOnceAndFormatIsChecked() throws Exception {
+    @Test public void initializationKeepsThePublishedCatalog() throws Exception {
         try (var store = store()) {
             assertEquals(catalog, store.catalog(config.index()).orElseThrow());
             assertEquals(catalog, store.initialize(new IndexCatalog(config.index(), UUID.randomUUID(), List.of("a", "c"))));
-        }
-        var db = config.metastore();
-        try (var raw = DynamoDbClient.builder().endpointOverride(db.endpoint()).region(Region.of(db.region()))
-                .credentialsProvider(EnvironmentVariableCredentialsProvider.create()).build()) {
-            var key = Map.of("pk", AttributeValue.builder().s(db.namespace() + "#legacy").build(),
-                    "sk", AttributeValue.builder().s("catalog").build());
-            var item = new java.util.HashMap<>(key);
-            item.put("storage_id", AttributeValue.builder().s(UUID.randomUUID().toString()).build());
-            item.put("shards", AttributeValue.builder().l(AttributeValue.builder().s("a").build()).build());
-            raw.putItem(r -> r.tableName(db.table()).item(item));
-            try (var store = store()) {
-                var failure = assertThrows(IOException.class, () -> store.catalog("legacy"));
-                assertTrue(failure.getMessage().contains("unsupported storage format"));
-            }
         }
     }
 
@@ -190,7 +175,7 @@ public class ReliveClientIT {
                         assertTrue(other.catalog("many").isEmpty());
                         assertThrows(IOException.class, () -> other.head(new Shard("many", ids.get(0))));
                         assertEquals(winner, other.initialize(winner));
-                        assertEquals(OptionalLong.of(1), other.append(new Shard("many", ids.get(200)), 0, register(), null));
+                        assertEquals(Optional.of(new MetaStore.AppendResult(1, true)), other.append(new Shard("many", ids.get(200)), 0, register(), null));
                     } catch (IOException error) { throw new AssertionError(error); }
                 }
             }
@@ -279,7 +264,7 @@ public class ReliveClientIT {
         org.junit.Assume.assumeTrue("Set RELIVE_IT_PEER_ROOT to a separately mounted view of RELIVE_IT_CFS_ROOT", peer != null && own != null);
         var relative = Path.of(own).toRealPath().relativize(temporary.getRoot().toPath().toRealPath());
         var readerConfig = new ReliveClientConfig(Path.of(peer).resolve(relative), config.index(), config.shards(), config.metastore(), 12, 5000);
-        try (var writer = client(); var reader = ReliveClient.open(readerConfig, store())) {
+        try (var writer = client(); var reader = ReliveClient.openExisting(readerConfig, store())) {
             for (int i = 0; i < 25; i++) {
                 writer.write("a", write(key(i), 5, "aa"));
                 assertEquals("row " + i, i + 1, read(reader, 9).size());
@@ -288,56 +273,7 @@ public class ReliveClientIT {
             writer.write("a", write(key(99), 6, "bb"));
             assertEquals(List.of(new Protocol.Entry(key(99), 6, "bb")), read(reader, 9, new Protocol.Scan(key(99), true, key(99), true, false, 1)));
         }
-        try (var reader = ReliveClient.open(readerConfig, store())) { assertEquals(26, read(reader, 9).size()); }
-    }
-
-    /**
-     * Observed reads through an independent mount (RELIVE_IT_PEER_ROOT): each returns a prefix of every segment,
-     * never a row past what an earlier read of the same reader showed missing in between, and once writes stop the
-     * reader sees every acknowledged row within the mount's attribute cache timeout (acregmax, 60 s by default). The
-     * time to converge is printed: it measures this mount's attribute cache, not Relive.
-     */
-    @Test public void observedReadsThroughAnIndependentMountConvergeAfterWritesStop() throws Exception {
-        String peer = System.getenv("RELIVE_IT_PEER_ROOT"), own = System.getenv("RELIVE_IT_CFS_ROOT");
-        org.junit.Assume.assumeTrue("Set RELIVE_IT_PEER_ROOT to a separately mounted view of RELIVE_IT_CFS_ROOT", peer != null && own != null);
-        var relative = Path.of(own).toRealPath().relativize(temporary.getRoot().toPath().toRealPath());
-        var readerConfig = new ReliveClientConfig(Path.of(peer).resolve(relative), config.index(), config.shards(), config.metastore(), 12, 5000);
-        var observed = Protocol.Consistency.observed(60_000);
-        int rows = 40;
-        try (var writer = client(); var reader = ReliveClient.open(readerConfig, store())) {
-            writer.write("a", write(key(0), 5, "aa"));
-            int seen = 0;
-            for (int i = 1; i < rows; i++) {
-                writer.write("a", write(key(i), 5, "aa"));
-                var found = read(reader, 9, observed);
-                // One writer appends keys in order: any prefix of its segment is a prefix of the keys.
-                for (int k = 0; k < found.size(); k++) assertEquals(key(k), found.get(k).key());
-                assertTrue("an observed read never moves backwards", found.size() >= seen);
-                seen = found.size();
-            }
-            long stopped = System.nanoTime();
-            int queries = 0;
-            while (true) {
-                var found = read(reader, 9, observed);
-                queries++;
-                for (int k = 0; k < found.size(); k++) assertEquals(key(k), found.get(k).key());
-                if (found.size() == rows) break;
-                assertTrue("not converged after 90 s: " + found.size() + " of " + rows,
-                        System.nanoTime() - stopped < TimeUnit.SECONDS.toNanos(90));
-                Thread.sleep(100);
-            }
-            System.out.printf("observed-convergence-ms %.1f queries %d seen-before-stop %d of %d%n",
-                    (System.nanoTime() - stopped) / 1e6, queries, seen, rows);
-        }
-    }
-
-    private static List<Protocol.Entry> read(ReliveClient client, long ts, Protocol.Consistency consistency) throws IOException {
-        var found = new ArrayList<Protocol.Entry>();
-        client.stream("a", new Protocol.Read(ts, List.of(ALL)), new ReliveClient.ReadSink() {
-            @Override public void begin(long observed, int count) { assertEquals(ts, observed); }
-            @Override public void entry(int scan, Protocol.Entry entry) { found.add(entry); }
-        }, consistency);
-        return found;
+        try (var reader = ReliveClient.openExisting(readerConfig, store())) { assertEquals(26, read(reader, 9).size()); }
     }
 
     /**
@@ -346,12 +282,12 @@ public class ReliveClientIT {
      */
     @Test public void rotationsKeepEveryAcknowledgedWriteVisible() throws Exception {
         var small = new ReliveClientConfig(config.cfsRoot(), config.index(), config.shards(), config.metastore(), 12, 5000,
-                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 30_000, 64L << 20, 256 * 1024, null, config.maintenance());
+                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 1_000_000, 30_000, 64L << 20, 256 * 1024, null, config.maintenance());
         String peer = System.getenv("RELIVE_IT_PEER_ROOT"), own = System.getenv("RELIVE_IT_CFS_ROOT");
         var readerRoot = peer == null || own == null ? config.cfsRoot()
                 : Path.of(peer).resolve(Path.of(own).toRealPath().relativize(temporary.getRoot().toPath().toRealPath()));
         var readerConfig = new ReliveClientConfig(readerRoot, config.index(), config.shards(), config.metastore(), 12, 5000);
-        try (var writer = ReliveClient.openExisting(small, store()); var reader = ReliveClient.open(readerConfig, store())) {
+        try (var writer = ReliveClient.openExisting(small, store()); var reader = ReliveClient.openExisting(readerConfig, store())) {
             int i = 0;
             for (; writer.stats().rotations() < 3; i++) {
                 assertTrue("no rotation after " + i + " writes", i < 400);
@@ -388,12 +324,13 @@ public class ReliveClientIT {
         org.junit.Assume.assumeTrue("cached sizes and exact reads need the native library", NativeIo.available());
         String peer = System.getenv("RELIVE_IT_PEER_ROOT"), own = System.getenv("RELIVE_IT_CFS_ROOT");
         org.junit.Assume.assumeTrue("Set RELIVE_IT_PEER_ROOT to a separately mounted view of RELIVE_IT_CFS_ROOT", peer != null && own != null);
-        var pageCache = new ReliveClientConfig.Reads("adaptive", "page_cache", "process", 0, 60_000, 600_000, 900_000, 5_000);
+        var pageCache = new ReliveClientConfig.Reads("adaptive", "page_cache", 600_000, 900_000, 5_000,
+                ReliveClientConfig.Reads.DEFAULTS.layoutCacheBytes());
         var peerRoot = Path.of(peer).resolve(Path.of(own).toRealPath().relativize(temporary.getRoot().toPath().toRealPath()));
         var storage = catalog.storageId().toString();
         assertNotEquals("the peer view has its own superblock", ReliveClient.mount(config.cfsRoot().resolve(storage)),
                 ReliveClient.mount(peerRoot.resolve(storage)));
-        try (var writer = client(); var reader = ReliveClient.open(withReads(peerRoot, pageCache), store())) {
+        try (var writer = client(); var reader = ReliveClient.openExisting(withReads(peerRoot, pageCache), store())) {
             long direct = ProcessMetrics.tailDirectExact.sum();
             for (int i = 0; i < 10; i++) {
                 writer.write("a", write(key(i), 5, "aa"));
@@ -413,7 +350,7 @@ public class ReliveClientIT {
                 for (var event : observer.events(b, 0, observer.head(b).generation())) layout = layout.apply(event);
                 for (var segment : layout.segments()) LocalSegments.forget(catalog.storageId(), segment.id());
             }
-            try (var sameMountReader = ReliveClient.open(withReads(config.cfsRoot(), pageCache), store())) {
+            try (var sameMountReader = ReliveClient.openExisting(withReads(config.cfsRoot(), pageCache), store())) {
                 long sameMount = ProcessMetrics.tailSameMount.sum();
                 var found = new ArrayList<Protocol.Entry>();
                 sameMountReader.stream("b", new Protocol.Read(9, List.of(ALL)), new ReliveClient.ReadSink() {
@@ -428,11 +365,11 @@ public class ReliveClientIT {
 
     private ReliveClientConfig withReads(Path root, ReliveClientConfig.Reads reads) {
         return new ReliveClientConfig(root, config.index(), config.shards(), config.metastore(), config.publicationAttempts(),
-                config.fileVisibilityTimeoutMillis(), config.maxRecordBytes(), config.segmentBytes(), config.prepareTimeoutMillis(),
+                config.fileVisibilityTimeoutMillis(), config.maxRecordBytes(), config.segmentBytes(), config.segmentRows(), config.prepareTimeoutMillis(),
                 config.readCacheBytes(), config.readAheadBytes(), config.objectStore(), config.maintenance(), reads);
     }
 
-    @Test public void ordinaryAppendsSendNoMetadataRequests() throws Exception {
+    @Test public void ordinaryAppendsPublishNothing() throws Exception {
         try (var writer = client(); var observer = store()) {
             writer.write("a", write(key(0), 1, "aa"));
             long waited = System.nanoTime();
@@ -443,10 +380,13 @@ public class ReliveClientIT {
                 assertTrue("the spare is registered", System.nanoTime() - waited < 30_000_000_000L);
                 Thread.sleep(20);
             }
-            long requests = writer.stats().databaseRequests();
+            // Layout refreshes read the head on their fixed schedule; appends must add no event of their own.
+            long generation = observer.head(shard).generation();
+            long publications = writer.stats().publications();
             for (int i = 1; i <= 20; i++) writer.write("a", write(key(i), 2, "bb"));
+            assertEquals("appends published an event", generation, observer.head(shard).generation());
+            assertEquals(publications, writer.stats().publications());
             assertEquals(0, writer.stats().rotations());
-            assertEquals("requests sent by ordinary appends", requests, writer.stats().databaseRequests());
         }
     }
 
@@ -498,7 +438,7 @@ public class ReliveClientIT {
         var list = scans.length == 0 ? List.of(ALL) : List.of(scans);
         var found = new ArrayList<Protocol.Entry>();
         client.stream("a", new Protocol.Read(ts, list), new ReliveClient.ReadSink() {
-            @Override public void begin(long observed, int count) { assertEquals(ts, observed); }
+            @Override public void begin(long readTs, int count) { assertEquals(ts, readTs); }
             @Override public void entry(int scan, Protocol.Entry entry) { found.add(entry); }
         });
         return found;

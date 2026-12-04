@@ -37,7 +37,6 @@ public class LocalSegmentTest {
     }
 
     @After public void close() throws IOException {
-        SegmentWriter.forceHook = null;
         writer.close();
         LocalSegments.forget(storage, id);
     }
@@ -54,7 +53,7 @@ public class LocalSegmentTest {
         writer.append(record(key, ts), 1, ts, ts, key, key, metrics);
     }
 
-    private static long refresh(SegmentView view) throws IOException { return Futures.join(view.refresh(SegmentView.Mode.FRESH)); }
+    private static long refresh(SegmentView view) throws IOException { return Futures.join(view.refresh()); }
 
     private LocalSegments.Handle handle() { return LocalSegments.find(storage, id, path()); }
 
@@ -67,22 +66,23 @@ public class LocalSegmentTest {
 
     @Test public void theDurableEndAdvancesAfterTheForceAndBeforeTheWriteReturns() throws IOException {
         var during = new AtomicLong(-1);
-        SegmentWriter.forceHook = segment -> during.set(handle().durable());
+        ForceChannel.beforeForce(writer, () -> during.set(handle().durable()));
         long before = handle().durable();
         append("0001", 1);
         assertEquals("not advanced while the record was unforced", before, during.get());
         assertEquals(before + record("0001", 1).length, handle().durable());
         assertEquals(writer.durable(), handle().durable());
         var view = view();
-        assertTrue(view.local());
+        long local = ProcessMetrics.tailLocal.sum();
         assertEquals(writer.durable(), refresh(view));
+        assertEquals(local + 1, ProcessMetrics.tailLocal.sum());
         assertEquals(1, view.newest("0001", 9).ts());
     }
 
     @Test public void aFailedForceNeverAdvancesTheDurableEndAndItsBytesStayInvisible() throws IOException {
         append("0001", 1);
         long durable = handle().durable();
-        SegmentWriter.forceHook = segment -> { throw new IOException("injected force failure"); };
+        ForceChannel.beforeForce(writer, () -> { throw new IOException("injected force failure"); });
         try {
             append("0002", 2);
             fail("the force failed");
@@ -93,10 +93,10 @@ public class LocalSegmentTest {
         assertTrue(java.nio.file.Files.size(path()) > durable);
         assertEquals(durable, handle().durable());
         assertEquals(LocalSegments.State.RETIRED, handle().state());
+        assertEquals("only the forced record contributes rows", 1, writer.rows());
         var view = view();
         assertEquals(durable, refresh(view));
         assertNull("a record whose force failed is never read", view.newest("0002", 9));
-        SegmentWriter.forceHook = null;
         try {
             append("0003", 3);
             fail("a failed writer accepts nothing more");
@@ -107,6 +107,20 @@ public class LocalSegmentTest {
         view.loadThrough(durable);
         assertNull(view.newest("0002", 9));
         assertEquals(1, view.newest("0001", 9).ts());
+    }
+
+    @Test public void aPreviouslyEmptyPreparedViewReadsTheFirstAcknowledgedRecord() throws IOException {
+        var view = view();
+        assertEquals(LocalSegments.State.PREPARED, handle().state());
+        long empty = refresh(view);
+        assertEquals(SegmentFormat.HEADER_BYTES, empty);
+        assertNull(view.newest("0001", 9));
+        writer.activated();
+        append("0001", 1);
+        long written = refresh(view);
+        assertTrue(written > empty);
+        assertEquals(1, view.newest("0001", 9, written).ts());
+        assertNull("the earlier query retains its empty bound", view.newest("0001", 9, empty));
     }
 
     @Test public void bytesAfterTheDurableEndAreNotRead() throws IOException {
@@ -185,8 +199,9 @@ public class LocalSegmentTest {
         append("0001", 1);
         LocalSegments.forget(storage, id);
         var view = view();
-        assertFalse(view.local());
+        long uncached = ProcessMetrics.tailDirectExact.sum() + ProcessMetrics.tailDirectAligned.sum();
         assertEquals(java.nio.file.Files.size(path()), refresh(view));
+        assertEquals(uncached + 1, ProcessMetrics.tailDirectExact.sum() + ProcessMetrics.tailDirectAligned.sum());
         assertEquals(1, view.newest("0001", 9).ts());
     }
 
@@ -198,9 +213,8 @@ public class LocalSegmentTest {
         assertEquals("index", handle().index);
         assertEquals("s0", handle().shard);
         assertEquals(LocalSegments.State.PREPARED, handle().state());
-        writer.activated(7);
+        writer.activated();
         assertEquals(LocalSegments.State.ACTIVE, handle().state());
-        assertEquals(7, handle().activation());
         try {
             LocalSegments.register(storage, id, "index", "s0", "client-test", path(), SegmentFormat.HEADER_BYTES);
             fail("a segment has one writer in a process");
@@ -230,12 +244,10 @@ public class LocalSegmentTest {
     }
 
     @Test public void onlyTheNewestClosedWritersKeepTheirReadDescriptors() throws IOException {
-        int before = LocalSegments.retainedOpen;
-        LocalSegments.retainedOpen = 2;
         var ids = new java.util.ArrayList<UUID>();
         try {
             append("0001", 1);
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i <= LocalSegments.RETAINED_OPEN; i++) {
                 var id = UUID.randomUUID();
                 ids.add(id);
                 try (var other = SegmentWriter.create(directory, id, new SegmentWriter.Registration(storage, "index", "s0", "client-test"))) {
@@ -250,13 +262,11 @@ public class LocalSegmentTest {
             // A reader of the oldest still reads its final end, through a descriptor of its own, and is counted.
             long fallbacks = ProcessMetrics.sharedChannelFallbacks.sum();
             var view = new SegmentView(path.apply(ids.get(0)), storage, ids.get(0), false, 200, IoExecutor.POOL, new CfsIo(), true);
-            assertTrue(view.local());
             refresh(view);
             assertEquals(2, view.newest("0002", 9).ts());
             assertEquals(fallbacks + 1, ProcessMetrics.sharedChannelFallbacks.sum());
             view.close();
         } finally {
-            LocalSegments.retainedOpen = before;
             for (var id : ids) LocalSegments.forget(storage, id);
         }
     }

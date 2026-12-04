@@ -15,10 +15,6 @@ final class SegmentWriter implements AutoCloseable {
     /** Who writes the segment, so readers in this process can recognize it; see {@link LocalSegments}. */
     record Registration(UUID storage, String index, String shard, String owner) {}
 
-    /** Test access: runs between a record's write and its force; throwing fails the force. */
-    interface ForceHook { void beforeForce(UUID segment) throws IOException; }
-    static volatile ForceHook forceHook;
-
     private final UUID id;
     private final FileChannel channel;
     private final LocalSegments.Handle handle;
@@ -27,7 +23,6 @@ final class SegmentWriter implements AutoCloseable {
     private long rows, minTs = Long.MAX_VALUE, maxTs;
     private String lower, upper;
     private boolean failed;
-    private long activation = -1;
 
     private SegmentWriter(UUID id, FileChannel channel, LocalSegments.Handle handle) {
         this.id = id;
@@ -69,16 +64,9 @@ final class SegmentWriter implements AutoCloseable {
 
     UUID id() { return id; }
     long durable() { return durable; }
-    boolean failed() { return failed; }
     long rows() { return rows; }
-    long minTs() { return rows == 0 ? 0 : minTs; }
-    long maxTs() { return maxTs; }
-    /** Generation of the confirmed rotation that activated this segment, or -1 before it. */
-    long activation() { return activation; }
-
-    void activated(long generation) {
-        activation = generation;
-        if (handle != null) handle.activated(generation);
+    void activated() {
+        if (handle != null) handle.activated();
     }
 
     /** The final state if no further record is appended: the end of the last forced record. */
@@ -100,8 +88,6 @@ final class SegmentWriter implements AutoCloseable {
             write(channel, ByteBuffer.wrap(record), durable);
             long written = System.nanoTime();
             metrics.write.record(written - started);
-            var hook = forceHook;
-            if (hook != null) hook.beforeForce(id);
             channel.force(false);
             metrics.fsync.record(System.nanoTime() - written);
         } catch (IOException | RuntimeException error) {

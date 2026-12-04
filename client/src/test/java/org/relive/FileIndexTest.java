@@ -123,7 +123,7 @@ public class FileIndexTest {
                 assertEquals(runs(expected(level1, scan, ts, Layout.Run::lower, Layout.Run::upper, Layout.Run::minTs)), runs(runs1));
                 for (int i = 1; i < runs1.size(); i++) assertTrue(runs1.get(i - 1).upper().compareTo(runs1.get(i).lower()) < 0);
                 assertEquals(segments.size(), new HashSet<>(segments).size());
-                assertEquals(layout.segments().stream().filter(Layout.Segment::active).count(), index.active().size());
+                assertEquals(layout.segments().stream().filter(Layout.Segment::active).count(), index.growing().size());
             }
         }
     }
@@ -173,17 +173,23 @@ public class FileIndexTest {
         assertEquals(List.of(), index.level0(scan, 0));
     }
 
-    @Test public void activeSegmentsAreAlwaysCandidates() {
+    @Test public void growingSegmentsAreCandidatesEvenWhenTheirDescriptorsAreEmpty() {
         var layout = layout(List.of(sealed("10", "20", 1, 1)), List.of(), List.of(), 2);
         var index = layout.files();
-        assertEquals(2, index.active().size());
+        assertEquals(2, index.growing().size());
         assertEquals(List.of(), index.sealed(new Protocol.Scan("90", true, "90", true, false, 1), 5));
-        // READY and empty SEALED segments are never candidates.
         var id = UUID.randomUUID();
-        var withSpare = layout.apply(new LayoutEvent.Ready(UUID.randomUUID(), id, "s", 1))
-                .apply(new LayoutEvent.Seal(UUID.randomUUID(), "s", List.of(LayoutEvent.Sealed.empty(id)), 2)).files();
-        assertEquals(1, withSpare.sealedFiles());
-        assertEquals(2, withSpare.active().size());
+        var withSpare = layout.apply(new LayoutEvent.Ready(UUID.randomUUID(), id, "s", 1));
+        assertEquals(3, withSpare.files().growing().size());
+        assertEquals(0, withSpare.segment(id).rows());
+        assertEquals(-1, withSpare.segment(id).length());
+        assertFalse("only a sealed segment can be proven empty", withSpare.segment(id).empty());
+        assertTrue(segments(withSpare.files().growing()).contains(id));
+        // Only an authoritative SEALED descriptor proves that an empty segment cannot grow.
+        var withEmpty = withSpare.apply(new LayoutEvent.Seal(UUID.randomUUID(), "s", List.of(LayoutEvent.Sealed.empty(id)), 2)).files();
+        assertEquals(1, withEmpty.sealedFiles());
+        assertEquals(2, withEmpty.growing().size());
+        assertFalse(segments(withEmpty.growing()).contains(id));
     }
 
     @Test public void eachLayoutKeepsItsOwnIndex() {

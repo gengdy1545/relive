@@ -8,9 +8,8 @@ import software.amazon.awssdk.services.dynamodb.model.*;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -32,17 +31,17 @@ public class DynamoMetaStoreTest {
         // The transaction fails because the marker exists: a delayed earlier attempt already appended the event.
         var fixture = new Fixture(cancelled("ConditionalCheckFailed", "None", "ConditionalCheckFailed"), 7);
         try (var store = fixture.store()) {
-            assertEquals(OptionalLong.of(7), store.append(SHARD, 9, EVENT, null));
+            assertEquals(Optional.of(new MetaStore.AppendResult(7, false)), store.append(SHARD, 9, EVENT, null));
         }
         var timedOut = new Fixture(ApiCallTimeoutException.create(10), 4);
         try (var store = timedOut.store()) {
-            assertEquals(OptionalLong.of(4), store.append(SHARD, 3, EVENT, null));
+            assertEquals(Optional.of(new MetaStore.AppendResult(4, false)), store.append(SHARD, 3, EVENT, null));
         }
     }
 
     @Test public void failuresWithoutAMarkerAreClassified() throws Exception {
         try (var store = new Fixture(cancelled("ConditionalCheckFailed", "None", "None"), -1).store()) {
-            assertEquals(OptionalLong.empty(), store.append(SHARD, 0, EVENT, null));
+            assertEquals(Optional.empty(), store.append(SHARD, 0, EVENT, null));
         }
         try (var store = new Fixture(cancelled("None", "None", "None", "ConditionalCheckFailed"), -1).store()) {
             assertThrows(MetaStore.LeaseLost.class, () -> store.append(SHARD, 0, EVENT, LEASE));
@@ -59,7 +58,7 @@ public class DynamoMetaStoreTest {
     @Test public void eachAppendWritesTheHeadEventAndMarkerTogether() throws Exception {
         var fixture = new Fixture(null, -1);
         try (var store = fixture.store()) {
-            assertEquals(OptionalLong.of(1), store.append(SHARD, 0, EVENT, LEASE));
+            assertEquals(Optional.of(new MetaStore.AppendResult(1, true)), store.append(SHARD, 0, EVENT, LEASE));
         }
         var items = fixture.transaction.transactItems();
         assertEquals(4, items.size());
@@ -100,7 +99,6 @@ public class DynamoMetaStoreTest {
                                 String key = request.key().get("sk").s();
                                 if (key.equals("catalog")) return GetItemResponse.builder().item(Map.of(
                                         "storage_id", AttributeValue.builder().s(UUID.randomUUID().toString()).build(),
-                                        "format", AttributeValue.builder().n(Integer.toString(MetaStore.FORMAT)).build(),
                                         "shards", AttributeValue.builder().l(AttributeValue.builder().s("a").build()).build())).build();
                                 if (key.equals("id#" + EVENT.id()) && marker > 0) return GetItemResponse.builder().item(Map.of(
                                         "generation", AttributeValue.builder().n(Long.toString(marker)).build())).build();

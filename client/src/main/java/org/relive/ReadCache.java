@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>One budget covers both. Open resources (decoded segment rows, SST directories and Bloom filters) come first and
  * may hold up to 7/8 of it; SST blocks hold the rest and at least 1/8. When resources exceed their share, idle ones are
- * closed least recently used first: sealed segments and SSTs before active segments, whose rebuild repeats the decoding
+ * closed least recently used first: sealed segments and SSTs before growing segments, whose rebuild repeats the decoding
  * of a whole segment. A resource in use by a query is never closed, so pinned resources can hold the cache above its
  * budget; {@link #snapshot} reports by how much and for how long.
  */
@@ -106,8 +106,6 @@ final class ReadCache {
 
     /** The process cache, or null before any client opened it. */
     static ReadCache shared() { return shared; }
-
-    long budget() { return budget; }
 
     <T extends Resource> Pin<T> pin(Object key, Class<T> type, Opener<T> opener) throws IOException {
         while (true) {

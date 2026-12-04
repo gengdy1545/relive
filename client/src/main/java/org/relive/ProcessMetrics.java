@@ -12,19 +12,13 @@ import java.util.concurrent.atomic.LongAdder;
 final class ProcessMetrics {
     private ProcessMetrics() {}
 
-    // ---- ACTIVE tail refreshes, by how the readable end was found ----
+    // ---- Growing-tail refreshes, by how the readable end was found ----
     /** Bounded by this process's writer: its durable end, read through the page cache. */
     static final LongAdder tailLocal = new LongAdder();
     /** Uncached read from the decoded end to the server's end of file, exact (native) or block aligned (Java). */
     static final LongAdder tailDirectExact = new LongAdder(), tailDirectAligned = new LongAdder();
-    /** Observed reads: the cached file size, read through the page cache. */
-    static final LongAdder tailCachedSize = new LongAdder();
-    /** Fresh reads of a writer in another process sharing this host's superblock: the same size and page cache. */
+    /** A writer in another process sharing this host's superblock: the same size and page cache. */
     static final LongAdder tailSameMount = new LongAdder();
-    /** Observed reads without the native library: a buffered read to the end of file this host caches. */
-    static final LongAdder tailBuffered = new LongAdder();
-    /** Observed refreshes that joined a tail read already in progress instead of starting one. */
-    static final LongAdder tailJoined = new LongAdder();
     /**
      * Refreshes that ended before the end of file they observed, and the bytes between: a record still arriving, torn or
      * stale cached bytes, or a write whose force failed. Observed length minus verified record end.
@@ -81,10 +75,7 @@ final class ProcessMetrics {
         out.put("tail_local", tailLocal.sum());
         out.put("tail_direct_exact", tailDirectExact.sum());
         out.put("tail_direct_aligned", tailDirectAligned.sum());
-        out.put("tail_cached_size", tailCachedSize.sum());
         out.put("tail_same_mount", tailSameMount.sum());
-        out.put("tail_buffered", tailBuffered.sum());
-        out.put("tail_joined", tailJoined.sum());
         out.put("tail_unverified", tailUnverified.sum());
         out.put("tail_unverified_bytes", tailUnverifiedBytes.sum());
         out.put("tail_skips", tailSkips.sum());

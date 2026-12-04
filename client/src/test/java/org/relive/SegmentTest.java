@@ -49,7 +49,7 @@ public class SegmentTest {
                 rows.stream().map(SortedRun.Row::key).max(String::compareTo).orElseThrow(), metrics);
     }
 
-    private SegmentView view() { return new SegmentView(SegmentWriter.path(directory, id), VISIBILITY, IO, new CfsIo()); }
+    private SegmentView view() { return new SegmentView(SegmentWriter.path(directory, id), null, null, false, VISIBILITY, IO, new CfsIo(), true); }
 
     private void refresh(SegmentView view) throws IOException { Futures.join(view.refresh()); }
 
@@ -81,12 +81,12 @@ public class SegmentTest {
     }
 
     /**
-     * A writer in "another process" appends whole records, each half at a time, while observed readers fix bounds and a
-     * fresh reader keeps extending the shared view. Each record holds every key at one timestamp, so the rows a fixed
+     * A writer in "another process" appends whole records, each half at a time, while readers fix bounds and another
+     * reader keeps extending the shared view. Each record holds every key at one timestamp, so the rows a fixed
      * bound selects all come from its last record, in every direction and limit, however far the view has grown since;
-     * bounds fall on record boundaries and never move backwards; after the writer stops, an observed read reaches the end.
+     * bounds fall on record boundaries and never move backwards; after the writer stops, a read reaches the end.
      */
-    @Test public void observedBoundsStayWholeWhileTheSharedViewGrows() throws Exception {
+    @Test public void queryBoundsStayWholeWhileTheSharedViewGrows() throws Exception {
         var path = SegmentWriter.path(directory, id);
         Files.write(path, SegmentFormat.MAGIC);
         int records = 300;
@@ -114,7 +114,7 @@ public class SegmentTest {
             finally { done.set(true); }
         });
         var growing = new Thread(() -> {
-            try { while (!done.get()) Futures.join(view.refresh(SegmentView.Mode.FRESH)); }
+            try { while (!done.get()) Futures.join(view.refresh()); }
             catch (Throwable error) { failure.compareAndSet(null, error); }
         });
         var readers = new ArrayList<Thread>();
@@ -124,7 +124,7 @@ public class SegmentTest {
                 var scans = List.of(new Protocol.Scan(null, false, null, false, false, 0),
                         new Protocol.Scan(null, false, null, false, true, 0), new Protocol.Scan("0002", true, "0006", false, false, 2));
                 while (!done.get()) {
-                    long bound = Futures.join(view.refresh(SegmentView.Mode.OBSERVED));
+                    long bound = Futures.join(view.refresh());
                     assertTrue("bounds never move backwards", bound >= last);
                     assertTrue("a bound is a record boundary: " + bound, ends.containsKey(bound));
                     last = bound;
@@ -153,8 +153,8 @@ public class SegmentTest {
         if (failure.get() != null) throw new AssertionError(failure.get());
         long deadline = System.nanoTime() + 5_000_000_000L;
         long bound;
-        while ((bound = Futures.join(view.refresh(SegmentView.Mode.OBSERVED))) < end) {
-            assertTrue("observed reads reach the end once writes stop", System.nanoTime() < deadline);
+        while ((bound = Futures.join(view.refresh())) < end) {
+            assertTrue("reads reach the end once writes stop", System.nanoTime() < deadline);
             Thread.sleep(10);
         }
         assertEquals(end, bound);
@@ -163,7 +163,7 @@ public class SegmentTest {
 
     /**
      * NFS WRITEs may arrive out of order: the second half of a record lands first, leaving a hole of zeros within the
-     * file size. Observed and fresh readers stop at the record and read it once the hole is filled, though the size never
+     * file size. Uncached and same-mount readers stop at the record and read it once the hole is filled, though the size never
      * changes.
      */
     @Test public void aRecordFilledInBehindAnUnchangedSizeIsReadOnceComplete() throws Exception {
@@ -178,20 +178,22 @@ public class SegmentTest {
             channel.force(true);
         }
         long size = Files.size(path);
-        for (var mode : SegmentView.Mode.values()) {
-            var view = view();
-            assertEquals(mode.name(), boundary, (long) Futures.join(view.refresh(mode)));
-            assertEquals(mode.name(), boundary, (long) Futures.join(view.refresh(mode)));
+        for (boolean sameMount : new boolean[] {false, true}) {
+            var view = new SegmentView(path, null, null, sameMount, VISIBILITY, IO, new CfsIo(), true);
+            String readPath = sameMount ? "same_mount" : "uncached";
+            assertEquals(readPath, boundary, (long) Futures.join(view.refresh()));
+            assertEquals(readPath, boundary, (long) Futures.join(view.refresh()));
             try (var channel = FileChannel.open(path, WRITE)) {
                 channel.write(ByteBuffer.wrap(second, 0, half), boundary);
                 channel.force(true);
             }
             assertEquals(size, Files.size(path));
-            long bound = Futures.join(view.refresh(mode));
-            if (bound < size) bound = Futures.join(view.refresh(mode));
-            assertEquals(mode.name(), size, bound);
+            long bound = Futures.join(view.refresh());
+            if (bound < size) bound = Futures.join(view.refresh());
+            assertEquals(readPath, size, bound);
             assertEquals(2, view.newest("0002", 9, bound).ts());
-            // Put the hole back for the next mode.
+            view.close();
+            // Put the hole back for the next I/O path.
             try (var channel = FileChannel.open(path, WRITE)) {
                 channel.write(ByteBuffer.wrap(new byte[half]), boundary);
                 channel.force(true);
@@ -368,7 +370,6 @@ public class SegmentTest {
         write(record("03", 3, "cc")); // Bytes of an interrupted later write stay outside the final length.
         var view = view();
         view.loadThrough(sealed);
-        assertTrue(view.loadedThrough(sealed));
         assertEquals("bb", newest(view, "02", 9).value());
         assertNull(newest(view, "03", 9));
         view.close();
@@ -456,7 +457,6 @@ public class SegmentTest {
         long durable = writer.durable();
         writer.close();
         assertThrows(IOException.class, () -> append(writer, "02", 2, "bb"));
-        assertTrue(writer.failed());
         assertEquals(durable, writer.durable());
         assertThrows(IOException.class, () -> append(writer, "02", 2, "bb"));
         assertEquals("a failed append leaves the file at its durable end", durable, Files.size(SegmentWriter.path(directory, id)));

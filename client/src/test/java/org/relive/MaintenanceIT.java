@@ -4,6 +4,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
@@ -31,6 +32,7 @@ public class MaintenanceIT {
     @Rule public TemporaryFolder temporary = new TemporaryFolder(root());
     private static final Protocol.Scan ALL = new Protocol.Scan(null, false, null, false, false, 0);
     private final List<String> uploaded = new ArrayList<>();
+    private final MemoryObjectStore memoryObjects = new MemoryObjectStore();
     private ReliveClientConfig.Database database;
     private ReliveClientConfig config;
 
@@ -67,14 +69,14 @@ public class MaintenanceIT {
 
     private ReliveClientConfig config(ReliveClientConfig.Maintenance maintenance, ReliveClientConfig.ObjectStorage objects) {
         return new ReliveClientConfig(temporary.getRoot().toPath(), "demo", List.of("a"), database, 12, 5000,
-                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 30_000, 64 << 20, 256 * 1024, objects, maintenance);
+                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 1_000_000, 30_000, 64 << 20, 256 * 1024, objects, maintenance);
     }
 
     private DynamoMetaStore store() throws IOException { return DynamoMetaStore.connect(database); }
 
     /** Object storage for this test, recording what it created so it can be removed afterwards. */
     private ObjectStore store(ReliveClientConfig current) throws IOException {
-        var delegate = current.objectStore() == null ? new MemoryObjectStore() : S3ObjectStore.connect(current.objectStore());
+        var delegate = current.objectStore() == null ? memoryObjects : S3ObjectStore.connect(current.objectStore());
         return new ObjectStore() {
             @Override public void put(String key, Path file) throws IOException {
                 uploaded.add(key);
@@ -92,7 +94,9 @@ public class MaintenanceIT {
             return report;
         }
     }
+    private ReliveClient open(ReliveClientConfig current) throws IOException { return ReliveClient.openExisting(current, store(), store(current), false); }
 
+    /** Deletes only the objects this test uploaded under its own prefix. */
     @Test public void flushAndLoweringPreserveReadsAcrossClientsAndMounts() throws Exception {
         var expected = new TreeMap<String, TreeMap<Long, String>>();
         var random = new Random(23);
@@ -129,7 +133,25 @@ public class MaintenanceIT {
         }
     }
 
-    private ReliveClient open(ReliveClientConfig current) throws IOException { return ReliveClient.openExisting(current, store(), store(current)); }
+    @Test public void theDynamoLayoutAndCheckpointsMatchAFullReplay() throws Exception {
+        try (var client = open(config)) {
+            for (int i = 0; i < 12; i++) client.write("a", new Protocol.Write(List.of(new Protocol.Mutation("0" + i % 10 + "ff", i + 1, "aa".repeat(3000)))));
+        }
+        var checkpointed = config(settings(200_000, 2, 1), null);
+        var objects = store(checkpointed);
+        try (var metadata = store()) {
+            var before = metadata.head(new MetaStore.Shard("demo", "a"));
+            round(checkpointed, objects);
+            var head = metadata.head(new MetaStore.Shard("demo", "a"));
+            assertTrue(head.checkpoint() + " after " + before.generation(), head.checkpoint() > 0);
+            var layout = Layout.EMPTY;
+            for (var event : metadata.events(head.shard(), 0, head.generation())) layout = layout.apply(event);
+            var fromCheckpoint = metadata.checkpoint(head);
+            for (var event : metadata.events(head.shard(), head.checkpoint(), head.generation())) fromCheckpoint = fromCheckpoint.apply(event);
+            assertEquals(layout, fromCheckpoint);
+        }
+        objects.close();
+    }
 
     private void assertSnapshots(TreeMap<String, TreeMap<Long, String>> expected, long ts) throws Exception {
         var roots = new ArrayList<Path>(List.of(config.cfsRoot()));
@@ -139,9 +161,9 @@ public class MaintenanceIT {
         }
         for (var root : roots) {
             var current = new ReliveClientConfig(root, config.index(), config.shards(), database, 12, 5000, config.maxRecordBytes(),
-                    config.segmentBytes(), config.prepareTimeoutMillis(), config.readCacheBytes(), config.readAheadBytes(),
+                    config.segmentBytes(), config.segmentRows(), config.prepareTimeoutMillis(), config.readCacheBytes(), config.readAheadBytes(),
                     config.objectStore(), config.maintenance());
-            try (var reader = ReliveClient.openExisting(current, store(), store(current))) {
+            try (var reader = ReliveClient.openExisting(current, store(), store(current), false)) {
                 for (long at : new long[]{1, ts / 2, ts}) {
                     var model = new TreeMap<String, String>();
                     for (var key : expected.keySet()) {
@@ -173,23 +195,4 @@ public class MaintenanceIT {
         }
     }
 
-    @Test public void theDynamoLayoutAndCheckpointsMatchAFullReplay() throws Exception {
-        try (var client = open(config)) {
-            for (int i = 0; i < 12; i++) client.write("a", new Protocol.Write(List.of(new Protocol.Mutation("0" + i % 10 + "ff", i + 1, "aa".repeat(3000)))));
-        }
-        var checkpointed = config(settings(200_000, 2, 1), null);
-        var objects = store(checkpointed);
-        try (var metadata = store()) {
-            var before = metadata.head(new MetaStore.Shard("demo", "a"));
-            round(checkpointed, objects);
-            var head = metadata.head(new MetaStore.Shard("demo", "a"));
-            assertTrue(head.checkpoint() + " after " + before.generation(), head.checkpoint() > 0);
-            var layout = Layout.EMPTY;
-            for (var event : metadata.events(head.shard(), 0, head.generation())) layout = layout.apply(event);
-            var fromCheckpoint = metadata.checkpoint(head);
-            for (var event : metadata.events(head.shard(), head.checkpoint(), head.generation())) fromCheckpoint = fromCheckpoint.apply(event);
-            assertEquals(layout, fromCheckpoint);
-        }
-        objects.close();
-    }
 }

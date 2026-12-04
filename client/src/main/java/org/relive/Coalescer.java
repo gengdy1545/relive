@@ -3,12 +3,8 @@ package org.relive;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Joins callers onto one run of the work. {@link #get} waits for a run that starts after the call, for callers that must
- * see what happened before they asked; {@link #join} also accepts the run already in progress.
- */
+/** Shares work that starts after each caller asks; callers arriving during a run wait for the next one. */
 final class Coalescer<T> {
     private final Executor executor;
     private final Callable<T> work;
@@ -25,15 +21,6 @@ final class Coalescer<T> {
             if (running == null) return begin();
             if (queued == null) queued = new CompletableFuture<>();
             return queued;
-        }
-    }
-
-    /** The run in progress, which may have started before this call, counted in {@code joins}; else a new run. */
-    CompletableFuture<T> join(LongAdder joins) {
-        synchronized (this) {
-            if (running == null) return begin();
-            joins.increment();
-            return running;
         }
     }
 

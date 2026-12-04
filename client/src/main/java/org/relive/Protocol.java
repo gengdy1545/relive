@@ -35,62 +35,8 @@ public final class Protocol {
             rows = List.copyOf(rows);
         }
     }
-    /**
-     * The layout generation at which the segment holding an acknowledged write was activated, in one index (named by
-     * its catalog's storage identity) and shard. A layout that applied every event through this generation lists the
-     * segment, as ACTIVE or SEALED, or the SSTs that replaced it. It proves nothing about the segment's tail.
-     */
-    public record Dependency(String storage, String index, String shard, long generation) {
-        public Dependency {
-            if (storage == null || index == null || shard == null || generation < 1)
-                throw new IllegalArgumentException("Invalid layout dependency");
-        }
-
-        /** The later of two dependencies of one index and shard; null stands for none. */
-        public static Dependency max(Dependency a, Dependency b) {
-            if (a == null) return b;
-            if (b == null) return a;
-            if (!a.storage.equals(b.storage) || !a.index.equals(b.index) || !a.shard.equals(b.shard))
-                throw new IllegalArgumentException("Dependencies of different indexes or shards do not combine");
-            return a.generation >= b.generation ? a : b;
-        }
-    }
-
-    /** {@code dependency} is null only for acknowledgements of writers that do not report it. */
-    public record Ack(int rows, @Optional Dependency dependency) {
-        public Ack(int rows) { this(rows, null); }
-    }
-
-    /**
-     * How current a read must be.
-     * <ul>
-     *   <li>{@link #FRESH}: every write acknowledged before the read was issued is visible. The read waits for a head read
-     *   that starts after it, and reads every active segment's tail after it.</li>
-     *   <li>{@link #after}: as fresh, but the layout need only have applied the caller's dependency, the latest over every
-     *   acknowledged write it depends on in this shard; a cached layout that has avoids the head read. Tails are read as
-     *   for a fresh read.</li>
-     *   <li>{@link #observed}: a cached layout whose head read began at most {@code maxStalenessMillis} ago, capped at
-     *   the client's {@code layout_max_age_ms}, and per active segment one bound fixed before reading from what this host
-     *   already knows: a local writer's durable end, else the file size this host caches. Only complete, checked records
-     *   before the bound count, and the bound never grows to cover appends that arrive during the read. Writes
-     *   acknowledged before the read may be missing, including whole segments activated after its layout; what it
-     *   returns is a consistent read of the prefixes it chose, not a snapshot of any earlier moment of the index. A
-     *   record whose write had an unknown outcome is treated as by a fresh read, until a layout the reader takes shows
-     *   the seal that excludes it.</li>
-     * </ul>
-     */
-    public record Consistency(String kind, long maxStalenessMillis, Dependency dependency) {
-        public static final Consistency FRESH = new Consistency("fresh", 0, null);
-
-        public Consistency {
-            if (!java.util.Set.of("fresh", "after", "observed").contains(kind) || maxStalenessMillis < 0
-                    || kind.equals("after") != (dependency != null))
-                throw new IllegalArgumentException("Invalid read consistency");
-        }
-
-        public static Consistency after(Dependency dependency) { return new Consistency("after", 0, dependency); }
-        public static Consistency observed(long maxStalenessMillis) { return new Consistency("observed", maxStalenessMillis, null); }
-    }
+    /** The number of rows in an acknowledged write. */
+    public record Ack(int rows) {}
 
     public record Scan(String lower, boolean lowerInclusive, String upper, boolean upperInclusive,
                        boolean descending, long limit) {
@@ -116,11 +62,6 @@ public final class Protocol {
     }
     public record Entry(String key, long ts, String value) {}
 
-    /** A record component that earlier metadata may lack; an absent value decodes as null. */
-    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
-    @java.lang.annotation.Target(java.lang.annotation.ElementType.RECORD_COMPONENT)
-    @interface Optional {}
-
     /** Reject missing/obsolete fields and numeric coercion before Gson constructs request records. */
     static <T> T decode(String json, Class<T> type) {
         try {
@@ -144,7 +85,6 @@ public final class Protocol {
             if (!fields.containsAll(object.keySet())) throw new IllegalArgumentException("Unexpected fields");
             for (var field : record.getRecordComponents()) {
                 var member = object.get(field.getName());
-                if (member == null && field.isAnnotationPresent(Optional.class) && !field.getType().isPrimitive()) continue;
                 check(member, field.getGenericType());
             }
         } else if (type == long.class || type == int.class) {

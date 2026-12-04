@@ -25,7 +25,6 @@ final class LocalSegments {
         final String index, shard, owner;
         final Path path;
         private volatile long durable;
-        private volatile long activation = -1;
         private volatile State state = State.PREPARED;
         /** A read-only descriptor the writer opened while preparing the file, so readers need no OPEN of their own. */
         private volatile java.nio.channels.FileChannel readChannel;
@@ -48,8 +47,6 @@ final class LocalSegments {
         /** The end of the last record whose write and force both succeeded. */
         long durable() { return durable; }
         State state() { return state; }
-        /** Generation of the confirmed rotation that activated this segment, or -1. */
-        long activation() { return activation; }
 
         /** Called after a record's force succeeded and before its write returns. */
         void advance(long end) {
@@ -59,8 +56,7 @@ final class LocalSegments {
             durable = end;
         }
 
-        void activated(long generation) {
-            activation = generation;
+        void activated() {
             if (state == State.PREPARED) state = State.ACTIVE;
         }
 
@@ -91,7 +87,7 @@ final class LocalSegments {
     /** Closed writers whose final ends stay known; older entries fall back to the uncached protocol. */
     static final int RETAINED_CLOSED = 4096;
     /** Closed writers whose shared read descriptors stay open; older ones are closed and readers open their own. */
-    static volatile int retainedOpen = 256;
+    static final int RETAINED_OPEN = 256;
 
     private static final ConcurrentHashMap<Key, Handle> HANDLES = new ConcurrentHashMap<>();
     private static final LinkedHashMap<Key, Handle> CLOSED = new LinkedHashMap<>();
@@ -121,14 +117,12 @@ final class LocalSegments {
             while (CLOSED.size() > RETAINED_CLOSED && iterator.hasNext()) {
                 Map.Entry<Key, Handle> oldest = iterator.next();
                 iterator.remove();
-                oldest.getValue().closeReadChannel();
-                HANDLES.remove(oldest.getKey(), oldest.getValue());
-                FORGOTTEN.increment();
+                forget(oldest.getKey().storage, oldest.getKey().segment);
             }
-            // Insertion order is closing order: all but the newest retainedOpen closed handles give up their descriptor.
+            // Insertion order is closing order: only the newest closed handles retain their descriptors.
             int open = CLOSED.size();
             for (var retained : CLOSED.values()) {
-                if (open-- <= retainedOpen) break;
+                if (open-- <= RETAINED_OPEN) break;
                 retained.closeReadChannel();
             }
         }
@@ -136,13 +130,16 @@ final class LocalSegments {
 
     static int size() { return HANDLES.size(); }
 
-    /** Test access: readers in this process no longer know the segment's writer, as in another process. */
+    /**
+     * Evicts a handle: subsequent readers use the general tail protocol instead of this writer's durable end.
+     */
     static void forget(UUID storage, UUID segment) {
         synchronized (CLOSED) {
             var key = new Key(storage, segment);
             var handle = HANDLES.remove(key);
             CLOSED.remove(key);
             if (handle != null && handle.state == State.CLOSED) handle.closeReadChannel();
+            FORGOTTEN.increment();
         }
     }
 

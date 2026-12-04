@@ -145,7 +145,7 @@ class MemoryMetaStore implements MetaStore {
         }
     }
 
-    @Override public OptionalLong append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
+    @Override public Optional<AppendResult> append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
         long delay = delays.getOrDefault(event.getClass(), 0L);
         if (delay > 0) {
             try { Thread.sleep(delay); }
@@ -157,7 +157,7 @@ class MemoryMetaStore implements MetaStore {
         return appendNow(shard, expected, event, guard);
     }
 
-    private synchronized OptionalLong appendNow(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
+    private synchronized Optional<AppendResult> appendNow(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
         appends++;
         var hook = beforeAppend;
         if (hook != null) hook.accept(shard, event);
@@ -166,15 +166,15 @@ class MemoryMetaStore implements MetaStore {
         var fault = typed != null && !typed.isEmpty() ? typed.remove(0) : faults.isEmpty() ? Fault.NONE : faults.remove(0);
         if (fault == Fault.UNKNOWN_NOT_APPLIED) throw new IOException("injected unknown outcome");
         var landed = state.markers.get(event.id());
-        if (landed != null) return OptionalLong.of(landed);
-        if (fault == Fault.CONTENTION || state.generation != expected) return OptionalLong.empty();
+        if (landed != null) return Optional.of(new AppendResult(landed, false));
+        if (fault == Fault.CONTENTION || state.generation != expected) return Optional.empty();
         if (guard != null && !(guard.owner().equals(state.owner) && guard.token() == state.token))
             throw new LeaseLost("lease lost");
         state.events.add(event);
         state.generation = expected + 1;
         state.markers.put(event.id(), state.generation);
         if (fault == Fault.UNKNOWN_APPLIED) throw new IOException("injected unknown outcome");
-        return OptionalLong.of(expected + 1);
+        return Optional.of(new AppendResult(expected + 1, true));
     }
 
     @Override public synchronized OptionalLong find(Shard shard, UUID eventId) {

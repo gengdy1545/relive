@@ -33,8 +33,7 @@ class SegmentFile implements AutoCloseable {
 
     /**
      * Opens wait up to {@code visibilityTimeoutMillis} for a file that this host cannot find yet: a published segment was
-     * forced with its directory first, but a lookup on another mount may lag. Tests extend this class to script the page
-     * cache, the server and the cached size separately.
+     * forced with its directory first, but a lookup on another mount may lag.
      */
     SegmentFile(Path path, LocalSegments.Handle local, CfsIo io, int visibilityTimeoutMillis) {
         this.path = path;
@@ -93,32 +92,6 @@ class SegmentFile implements AutoCloseable {
             filled = fill(buffered, bytes, from);
         }
         return filled == length ? bytes : java.util.Arrays.copyOf(bytes, filled);
-    }
-
-    /**
-     * Bytes from {@code from} through the page cache, to the end of file this host caches or to {@code limit} when it is
-     * not negative, on a descriptor of this file's own. Without the native library it stands in for the cached size:
-     * like that size, the end it finds may lag the server until this host revalidates the file's attributes.
-     */
-    byte[] bufferedToEnd(long from, long limit) throws IOException {
-        if (buffered == null) { buffered = open(() -> FileChannel.open(path, READ)); io.opening(); }
-        var out = new java.io.ByteArrayOutputStream();
-        var chunk = ByteBuffer.allocate(64 * 1024);
-        long position = from;
-        while (limit < 0 || position < limit) {
-            int want = limit < 0 ? chunk.capacity() : (int) Math.min(chunk.capacity(), limit - position);
-            chunk.clear().limit(want);
-            io.pread();
-            int n = buffered.read(chunk, position);
-            if (n <= 0) break;
-            io.read(n);
-            out.write(chunk.array(), 0, n);
-            position += n;
-            // A short read is the end of the file as this host sees it.
-            if (n < want) break;
-            if (chunk.capacity() < DirectBuffers.CHUNK) chunk = ByteBuffer.allocate(Math.min(DirectBuffers.CHUNK, 2 * chunk.capacity()));
-        }
-        return out.toByteArray();
     }
 
     private int fill(FileChannel channel, byte[] bytes, long from) throws IOException {
@@ -183,10 +156,10 @@ class SegmentFile implements AutoCloseable {
         return aligned().readFrom(from);
     }
 
-    /** The block-aligned Java read of earlier versions: [from, to) or fewer bytes. */
+    /** A block-aligned Java direct read: [from, to) or fewer bytes. */
     byte[] uncachedAlignedRange(long from, long to) throws IOException { return aligned().readRange(from, to); }
 
-    /** The block-aligned Java read of earlier versions, from {@code from} to the server's end of file. */
+    /** A block-aligned Java direct read, from {@code from} to the server's end of file. */
     DirectReader.Tail uncachedAlignedToEnd(long from) throws IOException { return aligned().readFrom(from); }
 
     /** The alignment of {@link #uncachedAlignedToEnd}: the block size the mount reports. */

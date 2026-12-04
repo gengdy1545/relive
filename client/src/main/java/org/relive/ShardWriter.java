@@ -13,6 +13,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -38,7 +40,6 @@ final class ShardWriter {
         final long minTs, maxTs, asked, rotationsBefore;
         final String lower, upper;
         boolean done;
-        long activation;
         Exception failure;
 
         Pending(SegmentFormat.Rows rows, long minTs, long maxTs, String lower, String upper, long asked, long rotationsBefore) {
@@ -56,7 +57,7 @@ final class ShardWriter {
     private final LayoutReader layouts;
     private final String owner;
     private final SegmentWriter.Registration registration;
-    private final long segmentBytes, prepareTimeoutNanos;
+    private final long segmentBytes, segmentRows, prepareTimeoutNanos, readyWaitNanos;
     private final int maxRecordBytes;
     private final Executor preparation, background;
     private final ClientMetrics metrics;
@@ -68,8 +69,18 @@ final class ShardWriter {
     /** Rotations completed by this writer; a waiter that sees it change waited behind a rotation. */
     private volatile long rotationCount;
     // Guarded by lock.
-    private SegmentWriter current, next;
-    private CompletableFuture<SegmentWriter> preparing;
+    private SegmentWriter current;
+    private Prepared next;
+    private CompletableFuture<Prepared> preparing;
+    private long activationWaitEnded;
+    private boolean waitedForActivation;
+    /** Confirmation is local and monotonic; the Ready event's wall-clock timestamp is diagnostic only. */
+    private record Prepared(SegmentWriter file, long eligibleAt) {}
+    /** Failed registrations keep their identities until a later publication or layout resolves them. */
+    private record Abandoned(LayoutEvent.Ready ready, LayoutEvent.Seal seal) {}
+    private final ConcurrentHashMap<UUID, Abandoned> abandoned = new ConcurrentHashMap<>();
+    private final AtomicBoolean cleanupScheduled = new AtomicBoolean();
+    private final Object cleanup = new Object();
     private boolean preparationFailed;
     private long preparationFailedAt;
     /** The final state of a segment that left the current position and is not yet sealed by a confirmed event. */
@@ -77,38 +88,49 @@ final class ShardWriter {
     /** A chosen rotation and its spare keep their identity until the log confirms them. */
     private LayoutEvent.Rotate rotation;
     private SegmentWriter rotationSpare;
-    private boolean activated, closed;
-
-    ShardWriter(Path directory, LayoutReader layouts, String owner, long segmentBytes, long prepareTimeoutMillis,
-                Executor preparation, Executor background, ClientMetrics metrics) {
-        this(directory, layouts, owner, null, segmentBytes, SegmentFormat.MAX_PAYLOAD_BYTES, prepareTimeoutMillis,
-                preparation, background, metrics);
-    }
+    private boolean activated;
+    private volatile boolean closed;
 
     /**
      * With a registration, readers in this process take this writer's durable ends; see {@link LocalSegments}. A record
      * holds at most {@code maxRecordBytes} of payload.
      */
     ShardWriter(Path directory, LayoutReader layouts, String owner, SegmentWriter.Registration registration, long segmentBytes,
-                int maxRecordBytes, long prepareTimeoutMillis, Executor preparation, Executor background, ClientMetrics metrics) {
+                long segmentRows, int maxRecordBytes, long prepareTimeoutMillis, Executor preparation, Executor background,
+                ClientMetrics metrics) {
         this.directory = directory;
         this.layouts = layouts;
         this.owner = owner;
         this.registration = registration;
         this.segmentBytes = segmentBytes;
+        this.segmentRows = segmentRows;
         this.maxRecordBytes = Math.min(maxRecordBytes, SegmentFormat.MAX_PAYLOAD_BYTES);
         this.prepareTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(prepareTimeoutMillis);
+        this.readyWaitNanos = TimeUnit.MILLISECONDS.toNanos(MetaStore.READY_WAIT_MS);
         this.preparation = preparation;
         this.background = background;
         this.metrics = metrics;
     }
 
     /**
-     * Appends and forces the write's rows, possibly in one record with concurrent writes, and returns the generation of
-     * the confirmed rotation that activated the segment holding them. A failure before the record's write began, such as
-     * an unavailable rotation, wrote nothing; a failure after it began leaves the outcome unknown and retires the segment.
+     * Starts preparing the first segment before the first append, so that the confirmation wait elapses while the
+     * process readies itself. Failure leaves the writer unchanged: the first append retries the preparation.
      */
-    long append(SegmentFormat.Rows rows, long minTs, long maxTs, String lower, String upper) throws IOException {
+    void prime() {
+        lock.lock();
+        try {
+            prepareAhead();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Appends and forces the write's rows, possibly in one record with concurrent writes. A failure before the record's
+     * write began, such as an unavailable rotation, wrote nothing; a failure after it began leaves the outcome unknown
+     * and retires the segment.
+     */
+    void append(SegmentFormat.Rows rows, long minTs, long maxTs, String lower, String upper) throws IOException {
         var write = new Pending(rows, minTs, maxTs, lower, upper, System.nanoTime(), rotationCount);
         boolean interrupted = false, leader;
         synchronized (queue) {
@@ -135,7 +157,6 @@ final class ShardWriter {
         if (interrupted) Thread.currentThread().interrupt();
         if (write.failure instanceof RuntimeException unchecked) throw unchecked;
         if (write.failure != null) throw (IOException) write.failure;
-        return write.activation;
     }
 
     /** Writes records of queued writes, oldest first, until {@code own} has its outcome; then hands the role on. */
@@ -181,7 +202,6 @@ final class ShardWriter {
         for (var write : group) metrics.writerWait.record(started - write.asked);
         boolean rotating = false;
         Exception failure = null;
-        long activation = -1;
         try {
             if (closed) throw new IOException("Index client is closed");
             if (current == null) {
@@ -208,8 +228,7 @@ final class ShardWriter {
                 throw new UnknownOutcome(error);
             }
             metrics.appendedBytes.add(record.length);
-            activation = segment.activation();
-            if (segment.durable() >= segmentBytes) leave();
+            if (segment.rows() >= segmentRows || segment.durable() >= segmentBytes) leave();
             else collectSpare();
         } catch (IOException | RuntimeException error) {
             failure = error;
@@ -218,18 +237,16 @@ final class ShardWriter {
             finish(group, new UnknownOutcome(error), rotating);
             throw error;
         }
-        finish(group, failure, activation, rotating);
+        finish(group, failure, rotating);
     }
 
-    private void finish(List<Pending> group, Exception failure, boolean rotating) { finish(group, failure, -1, rotating); }
-
-    private void finish(List<Pending> group, Exception failure, long activation, boolean rotating) {
+    private void finish(List<Pending> group, Exception failure, boolean rotating) {
         long done = System.nanoTime();
         synchronized (queue) {
             for (var write : group) {
-                write.activation = activation;
                 write.failure = copy(failure);
                 write.done = true;
+                if (waitedForActivation && activationWaitEnded - write.asked >= 0) metrics.activationWaitingWrites.increment();
                 // Requests that performed a rotation, that waited behind one, and the others are reported apart.
                 (rotating ? metrics.appendRotating : rotationCount != write.rotationsBefore ? metrics.appendBehindRotation
                         : metrics.appendNormal).record(done - write.asked);
@@ -282,14 +299,13 @@ final class ShardWriter {
                 rotationSpare = spare;
             }
             var event = rotation;
-            long generation;
             try {
-                generation = layouts.publish(event, null, layout -> admitRotation(layout, event));
+                layouts.publish(event, null, layout -> admitRotation(layout, event));
             } catch (IOException | RuntimeException unavailable) {
                 metrics.rotationFailures.increment();
                 throw new IOException("Segment rotation is unavailable; nothing was written", unavailable);
             }
-            rotationSpare.activated(generation);
+            rotationSpare.activated();
         } finally {
             if (sealing) metrics.rotation.record(System.nanoTime() - started);
         }
@@ -306,35 +322,64 @@ final class ShardWriter {
         prepareAhead();
     }
 
-    /** The READY spare, waiting at most prepare_timeout_ms for one that is being prepared. */
+    /** Preparation and the registration-confirmation wait share one prepare_timeout_ms budget. */
     private SegmentWriter takeSpare(boolean rotating) throws IOException {
+        long started = System.nanoTime(), deadline = started + prepareTimeoutNanos;
         collectSpare();
-        if (next != null) {
-            var spare = next;
-            next = null;
-            return spare;
+        if (next == null) {
+            if (rotating) (preparationFailed ? metrics.spareWaitsAfterFailure : metrics.spareWaitsInFlight).increment();
+            if (preparing == null) startPreparation();
+            try {
+                next = preparing.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                preparing = null;
+                preparationFailed = false;
+            } catch (TimeoutException slow) {
+                // Preparation continues; a later attempt reuses this same spare and its confirmation time.
+                throw new IOException("No segment was prepared within prepare_timeout_ms; nothing was written", slow);
+            } catch (ExecutionException failed) {
+                preparing = null;
+                preparationFailed = true;
+                preparationFailedAt = System.nanoTime();
+                throw new IOException("Segment preparation failed; nothing was written", failed.getCause());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting for a prepared segment; nothing was written", interrupted);
+            } finally {
+                if (rotating) metrics.spareWait.record(System.nanoTime() - started);
+            }
         }
-        if (rotating) (preparationFailed ? metrics.spareWaitsAfterFailure : metrics.spareWaitsInFlight).increment();
-        if (preparing == null) startPreparation();
+        awaitEligible(next, deadline);
+        var spare = next.file();
+        next = null;
+        return spare;
+    }
+
+    /** Never activates early, including after a timeout, interruption or spurious wakeup. */
+    private void awaitEligible(Prepared spare, long deadline) throws IOException {
         long started = System.nanoTime();
+        boolean waited = spare.eligibleAt() - started > 0, completed = false;
         try {
-            var spare = preparing.get(prepareTimeoutNanos, TimeUnit.NANOSECONDS);
-            preparing = null;
-            preparationFailed = false;
-            return spare;
-        } catch (TimeoutException slow) {
-            // The preparation continues and becomes the spare of a later attempt.
-            throw new IOException("No segment was prepared within prepare_timeout_ms; nothing was written", slow);
-        } catch (ExecutionException failed) {
-            preparing = null;
-            preparationFailed = true;
-            preparationFailedAt = System.nanoTime();
-            throw new IOException("Segment preparation failed; nothing was written", failed.getCause());
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while waiting for a prepared segment", interrupted);
+            for (long now = started; spare.eligibleAt() - now > 0; now = System.nanoTime()) {
+                long budget = deadline - now;
+                if (budget <= 0)
+                    throw new IOException("Prepared segment was not eligible within prepare_timeout_ms; nothing was written");
+                try { TimeUnit.NANOSECONDS.sleep(Math.min(spare.eligibleAt() - now, budget)); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for segment eligibility; nothing was written", interrupted);
+                }
+            }
+            if (System.nanoTime() - deadline > 0)
+                throw new IOException("Prepared segment was not eligible within prepare_timeout_ms; nothing was written");
+            completed = true;
         } finally {
-            if (rotating) metrics.spareWait.record(System.nanoTime() - started);
+            long done = System.nanoTime();
+            if (waited) {
+                activationWaitEnded = done;
+                waitedForActivation = true;
+            }
+            metrics.activationWait.record(waited ? done - started : 0, completed);
+            if (!activated) metrics.initialActivationWait.record(waited ? done - started : 0, completed);
         }
     }
 
@@ -353,9 +398,9 @@ final class ShardWriter {
         if (!preparationFailed || System.nanoTime() - preparationFailedAt > RETRY_NANOS) prepareAhead();
     }
 
-    /** Keeps one spare in preparation while this writer has an active segment and none is ready. */
+    /** Keeps one spare in preparation while this writer is open and none is ready; the first one needs no active segment. */
     private void prepareAhead() {
-        if (activated && !closed && next == null && preparing == null) startPreparation();
+        if (!closed && next == null && preparing == null) startPreparation();
     }
 
     private void startPreparation() {
@@ -364,7 +409,12 @@ final class ShardWriter {
     }
 
     /** Creates and forces the file with its directory entry, then registers it READY; it holds no records. */
-    private SegmentWriter prepare(UUID id) {
+    private Prepared prepare(UUID id) {
+        // Do not accumulate READY files while an earlier registration or its empty seal remains uncertain.
+        if (!cleanAbandoned()) {
+            metrics.preparationFailures.increment();
+            throw new CompletionException(new IOException("An abandoned segment could not be sealed; nothing was written"));
+        }
         long started = System.nanoTime();
         SegmentWriter file;
         try {
@@ -375,8 +425,8 @@ final class ShardWriter {
         }
         long created = System.nanoTime();
         metrics.prepareCreate.record(created - started);
+        var event = new LayoutEvent.Ready(UUID.randomUUID(), id, owner, System.currentTimeMillis());
         try {
-            var event = new LayoutEvent.Ready(UUID.randomUUID(), id, owner, System.currentTimeMillis());
             layouts.publish(event, null, layout -> {
                 var segment = layout.segment(id);
                 if (segment == null) return true;
@@ -384,16 +434,78 @@ final class ShardWriter {
                 throw new IOException("Prepared segment is registered in another state: " + id);
             });
         } catch (IOException | RuntimeException failure) {
-            // A registration with an unknown outcome may still land; close seals such READY leftovers.
+            // Absence of a marker now cannot exclude a request still in flight at the metadata service.
+            abandoned.put(id, new Abandoned(event, new LayoutEvent.Seal(UUID.randomUUID(), owner,
+                    List.of(LayoutEvent.Sealed.empty(id)), System.currentTimeMillis())));
             metrics.preparationFailures.increment();
             close(file);
+            scheduleCleanup();
             throw new CompletionException(failure);
         }
         long registered = System.nanoTime();
         metrics.prepareRegister.record(registered - created);
         metrics.prepare.record(registered - started);
         metrics.prepared.increment();
-        return file;
+        var spare = new Prepared(file, registered + readyWaitNanos);
+        return spare;
+    }
+
+    /**
+     * Resolves an unknown registration by retrying the same event identity, then seals it empty. A missing marker is
+     * never treated as proof of failure: the old request may still land, but its marker prevents a second landing.
+     * No subsequent spare is created until these empty seals are confirmed. Other owners are never touched.
+     */
+    private boolean cleanAbandoned() {
+        if (abandoned.isEmpty()) return true;
+        synchronized (cleanup) {
+            try {
+                for (var unused : List.copyOf(abandoned.values())) {
+                    var id = unused.ready().segment();
+                    layouts.publish(unused.ready(), null, current -> {
+                        var found = current.segment(id);
+                        if (found == null) return true;
+                        if (!found.owner().equals(owner)) throw new IOException("Abandoned segment changed owner: " + id);
+                        if (found.ready() || found.sealed() && found.empty()) return false;
+                        throw new IOException("Abandoned segment is not empty: " + id);
+                    });
+                    layouts.publish(unused.seal(), null, current -> {
+                        var found = current.segment(id);
+                        if (found == null) return false; // Maintenance may already have removed an empty sealed segment.
+                        if (!found.owner().equals(owner)) throw new IOException("Abandoned segment changed owner: " + id);
+                        if (found.ready()) return true;
+                        if (found.sealed() && found.empty()) return false;
+                        throw new IOException("Abandoned segment is not empty: " + id);
+                    });
+                    metrics.sealed.increment();
+                    abandoned.remove(id, unused);
+                }
+            } catch (IOException | RuntimeException unavailable) {
+                metrics.sealFailures.increment();
+            }
+        }
+        boolean complete = abandoned.isEmpty();
+        if (!complete) scheduleCleanup();
+        return complete;
+    }
+
+    /** Unknown registrations are revisited while the client lives, even when no new write arrives. */
+    private void scheduleCleanup() {
+        if (closed || !cleanupScheduled.compareAndSet(false, true)) return;
+        CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS).execute(() -> {
+            if (closed) {
+                cleanupScheduled.set(false);
+                return;
+            }
+            try {
+                background.execute(() -> {
+                    cleanupScheduled.set(false);
+                    if (!closed) cleanAbandoned();
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                cleanupScheduled.set(false);
+                if (!closed) throw rejected;
+            }
+        });
     }
 
     /** True to append the rotation, false when the log already holds it; throws when the layout contradicts it. */
@@ -479,8 +591,8 @@ final class ShardWriter {
     private List<UUID> releaseSpares(long waitNanos) {
         var spares = new ArrayList<UUID>();
         if (next != null) {
-            spares.add(next.id());
-            close(next);
+            spares.add(next.file().id());
+            close(next.file());
             next = null;
         }
         if (preparing != null) {
@@ -488,13 +600,13 @@ final class ShardWriter {
             preparing = null;
             try {
                 var spare = pending.get(Math.max(0, waitNanos), TimeUnit.NANOSECONDS);
-                spares.add(spare.id());
-                close(spare);
+                spares.add(spare.file().id());
+                close(spare.file());
             } catch (TimeoutException slow) {
-                pending.thenAccept(ShardWriter::close);
+                pending.thenAccept(spare -> close(spare.file()));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                pending.thenAccept(ShardWriter::close);
+                pending.thenAccept(spare -> close(spare.file()));
             } catch (ExecutionException failed) {
                 // Nothing to close; a registration that landed anyway is found in the layout.
             }

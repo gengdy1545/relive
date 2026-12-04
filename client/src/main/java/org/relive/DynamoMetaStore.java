@@ -198,8 +198,6 @@ final class DynamoMetaStore implements MetaStore {
         MetaStore.identifier(index);
         var item = get(catalogKey(index));
         if (item.isEmpty()) return Optional.empty();
-        if (!item.containsKey("format") || !Integer.toString(FORMAT).equals(item.get("format").n()))
-            throw new IOException("Index " + index + " uses an unsupported storage format; create a new index");
         try {
             var catalog = new IndexCatalog(index, uuid(item, "storage_id"),
                     item.get("shards").l().stream().map(AttributeValue::s).toList());
@@ -220,7 +218,6 @@ final class DynamoMetaStore implements MetaStore {
         var item = new HashMap<>(catalogKey(candidate.index()));
         item.put("storage_id", string(candidate.storageId().toString()));
         item.put("shards", AttributeValue.builder().l(candidate.shards().stream().map(DynamoMetaStore::string).toList()).build());
-        item.put("format", number(FORMAT));
         try {
             for (int first = 0; first < candidate.shards().size(); first += INITIALIZATION_BATCH) {
                 var writes = new ArrayList<TransactWriteItem>();
@@ -385,7 +382,7 @@ final class DynamoMetaStore implements MetaStore {
         }
     }
 
-    @Override public OptionalLong append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
+    @Override public Optional<AppendResult> append(Shard shard, long expected, LayoutEvent event, Lease guard) throws IOException {
         if (expected < 0 || expected == Long.MAX_VALUE) throw new IOException("Invalid layout generation");
         requireShard(shard);
         long next = expected + 1;
@@ -408,12 +405,12 @@ final class DynamoMetaStore implements MetaStore {
                 .expressionAttributeValues(Map.of(":owner", string(guard.owner()), ":token", number(guard.token())))).build());
         try {
             client.transactWriteItems(r -> r.transactItems(writes));
-            return OptionalLong.of(next);
+            return Optional.of(new AppendResult(next, true));
         } catch (SdkException error) {
             // The marker decides first: an earlier attempt of this event may have landed, even after a timeout.
             try {
                 var found = find(shard, event.id());
-                if (found.isPresent()) return found;
+                if (found.isPresent()) return Optional.of(new AppendResult(found.getAsLong(), false));
             } catch (IOException readFailure) {
                 error.addSuppressed(readFailure);
                 throw new IOException("Layout append outcome unavailable for " + shard, error);
@@ -424,9 +421,9 @@ final class DynamoMetaStore implements MetaStore {
                     throw new LeaseLost("Maintenance lease of " + shard + " was superseded");
                 if (reasons.stream().anyMatch(reason -> "TransactionConflict".equals(reason.code()))
                         || !reasons.isEmpty() && "ConditionalCheckFailed".equals(reasons.get(0).code()))
-                    return OptionalLong.empty();
+                    return Optional.empty();
             }
-            if (error instanceof TransactionConflictException) return OptionalLong.empty();
+            if (error instanceof TransactionConflictException) return Optional.empty();
             throw new IOException("Layout append outcome unavailable for " + shard, error);
         }
     }

@@ -13,32 +13,25 @@ import java.util.concurrent.Executor;
  * Decoded rows of one segment, shared by the queries of a process. Each query fixes, per segment, the end of the
  * prefix it reads (its bound): rows decoded later by other queries are invisible to it.
  *
- * <p>An ACTIVE segment's readable end is found in one of three ways:
+ * <p>A growing segment's readable end (READY or ACTIVE in a cached layout) is found in one of three ways:
  * <ul>
  *   <li><b>local</b>: a writer in this process ({@link LocalSegments}) published the end of its last forced record before
  *   returning that record's write. A read samples it after the query began and reads up to it through the page cache,
  *   which on this host already holds what the writer wrote. Every record within it is complete and forced, so a record
  *   that fails there is corruption, not an unfinished write.</li>
- *   <li><b>fresh</b>: any other writer. An uncached read from the decoded end, started after the query, reads to the
+ *   <li><b>uncached</b>: any other writer. An uncached read from the decoded end, started after the query, reads to the
  *   server's end of file.</li>
- *   <li><b>observed</b>: the end is the file size this host caches, fixed before reading, and the bytes come from the
- *   page cache; without the native library, the end of a read through the page cache. A query that asked for it may
- *   miss writes acknowledged before it, and joins a read already in progress instead of waiting for one that starts
- *   after it.</li>
  *   <li><b>same mount</b> (opt-in): a writer in another process of this host on the same superblock. Its writes reach
- *   this host's page cache and file size before they are forced, so the observed read is fresh for it, and it avoids
- *   uncached reads, which would make that writer's next buffered write wait (inode_dio_wait).</li>
+ *   this host's page cache and file size before they are forced. Reading those after the query began covers every ACK
+ *   and avoids uncached reads, which would make that writer's next buffered write wait (inode_dio_wait).</li>
  * </ul>
- * With {@code adaptive} off, every ACTIVE read is the block-aligned uncached read of earlier versions.
+ * With {@code adaptive} off, every growing-tail read is a block-aligned uncached read.
  */
 final class SegmentView implements ReadCache.Resource {
     /** The same key and timestamp hold different values. */
     static final class Conflict extends IOException {
         Conflict(String message) { super(message); }
     }
-
-    /** What a query requires of an ACTIVE tail. */
-    enum Mode { FRESH, OBSERVED }
 
     record Version(String key, long ts) implements Comparable<Version> {
         @Override public int compareTo(Version other) {
@@ -56,7 +49,7 @@ final class SegmentView implements ReadCache.Resource {
     private final LocalSegments.Handle local;
     private final boolean sameMount;
     private final SegmentFile file;
-    private final Coalescer<Long> fresh, observed;
+    private final Coalescer<Long> fresh;
     private final ConcurrentSkipListMap<Version, Entry> rows = new ConcurrentSkipListMap<>();
     // Written under this monitor: the end of the decoded prefix; zero until the header is checked.
     private volatile long decoded;
@@ -66,16 +59,9 @@ final class SegmentView implements ReadCache.Resource {
     /** The final length once some layout showed the segment sealed; no read goes past it afterwards. */
     private volatile long finalLength = -1;
     private volatile long weight = 1024;
-    // Under this monitor: bytes within a cached size did not parse, so the next observed read of them bypasses caches.
+    // Under this monitor: bytes within a cached size did not parse, so the next page-cache read of them bypasses caches.
     private boolean bypass;
-    // Under this monitor: the end of file the last observed read fixed as its bound.
-    private long observedEnd;
     private volatile boolean rebuilding;
-
-    /** A view of a segment whose writer, if any, is outside this process, with adaptive reads; used by tests. */
-    SegmentView(Path path, int visibilityTimeoutMillis, Executor executor, CfsIo io) {
-        this(path, null, null, false, visibilityTimeoutMillis, executor, io, true);
-    }
 
     /**
      * {@code storage} and {@code segment} identify the file for {@link LocalSegments}; {@code io} counts its reads.
@@ -88,7 +74,7 @@ final class SegmentView implements ReadCache.Resource {
                 visibilityTimeoutMillis, executor, adaptive, local -> new SegmentFile(path, local, io, visibilityTimeoutMillis));
     }
 
-    /** As above with a given file accessor; tests script it. */
+    /** Binds a segment's tail policy to its file accessor and optional local writer. */
     SegmentView(Path path, LocalSegments.Handle local, boolean sameMount, int visibilityTimeoutMillis, Executor executor,
                 boolean adaptive, java.util.function.Function<LocalSegments.Handle, SegmentFile> files) {
         this.path = path;
@@ -100,16 +86,9 @@ final class SegmentView implements ReadCache.Resource {
         // A writer sharing this host's superblock updates its page cache and file size before it forces, so a size
         // sampled after the query began covers every acknowledged record, as a read from the server would.
         this.fresh = new Coalescer<>(executor, () -> !adaptive ? extendAligned()
-                : this.sameMount && file.cachedSizeAvailable() ? extendObserved() : extendFresh());
-        this.observed = new Coalescer<>(executor, () -> !adaptive ? extendAligned() : extendObserved());
+                : this.sameMount && file.cachedSizeAvailable() ? extendSameMount() : extendFresh());
         ProcessMetrics.viewOpens.increment();
     }
-
-    /** Whether reads of this segment take the end published by a writer in this process. */
-    boolean local() { return local != null; }
-
-    /** Whether fresh reads of this segment use this host's page cache because its writer shares the superblock. */
-    boolean sameMount() { return sameMount; }
 
     /** Counts this view's first decoding as the rebuild of an evicted view. */
     void rebuilding() {
@@ -121,21 +100,15 @@ final class SegmentView implements ReadCache.Resource {
     /**
      * Decodes every record a query that calls this now may need, and returns the query's bound: the end of the prefix it
      * reads. A local segment is extended in the calling thread. Other reads are shared with concurrent queries of the
-     * same mode: a fresh query waits for a read that starts after this call, an observed query joins one in progress.
+     * same segment: every query waits for a read that starts after this call.
      */
-    CompletableFuture<Long> refresh(Mode mode) {
+    CompletableFuture<Long> refresh() {
         if (local != null) {
             try { return CompletableFuture.completedFuture(extendLocal()); }
             catch (IOException | RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
         }
-        return mode == Mode.OBSERVED ? observed.join(ProcessMetrics.tailJoined) : fresh.get();
+        return fresh.get();
     }
-
-    /** As {@link #refresh(Mode)} for a fresh read. */
-    CompletableFuture<Long> refresh() { return refresh(Mode.FRESH); }
-
-    /** Whether a previous load already decoded exactly this final length. */
-    boolean loadedThrough(long length) { return decoded == length; }
 
     /** Whether a previous load already decoded exactly this sealed segment and checked it against its descriptor. */
     boolean loadedThrough(Layout.Segment sealed) { return checked == sealed.length() && decoded == sealed.length(); }
@@ -257,7 +230,7 @@ final class SegmentView implements ReadCache.Resource {
         return decoded;
     }
 
-    /** The block-aligned uncached read of earlier versions, kept as the non-adaptive path; never past a final length. */
+    /** The block-aligned uncached read used by the non-adaptive path; never past a final length. */
     private synchronized long extendAligned() throws IOException {
         long started = System.nanoTime();
         long suspect = -1;
@@ -290,31 +263,16 @@ final class SegmentView implements ReadCache.Resource {
     }
 
     /**
-     * Fixes this refresh's bound L before decoding anything: the file size this host caches, or, without the native
-     * library, the end of a read through the page cache. Reads [decoded, L) through the page cache; bytes appended after
-     * L wait for a later refresh, however long this one takes. Bytes within L that do not parse (a record still arriving,
-     * a torn or stale cached copy, a short read) are read again by the next refresh, uncached and still only up to its
-     * L; a failing record that a valid successor shows was forced is re-read uncached at once within the same L and,
-     * failing again, is corruption. Without the native library, an uncached re-read keeps the L that failed.
+     * Fixes this refresh's bound L from the file size shared with the writer on this mount, then reads [decoded, L)
+     * through the page cache. Bytes appended after L wait for a later refresh. Bytes within L that do not parse or a
+     * short read are retried uncached next time. A failing record with a valid successor is re-read uncached within L
+     * at once and, if it fails again, is corruption.
      */
-    private synchronized long extendObserved() throws IOException {
+    private synchronized long extendSameMount() throws IOException {
         long started = System.nanoTime();
-        // Without the native library, the buffered read that finds L also returns the bytes below it.
-        byte[] bytes = null;
-        long length;
-        if (file.cachedSizeAvailable()) {
-            length = file.cachedSize();
-            (sameMount ? ProcessMetrics.tailSameMount : ProcessMetrics.tailCachedSize).increment();
-        } else if (bypass && observedEnd > decoded) {
-            length = observedEnd;
-        } else {
-            bypass = false;
-            bytes = file.bufferedToEnd(decoded, finalLength);
-            length = decoded + bytes.length;
-            ProcessMetrics.tailBuffered.increment();
-        }
+        long length = file.cachedSize();
+        ProcessMetrics.tailSameMount.increment();
         if (finalLength >= 0) length = Math.min(length, finalLength);
-        observedEnd = length;
         if (length <= decoded) ProcessMetrics.tailSkips.increment();
         long suspect = -1;
         while (length > decoded) {
@@ -322,15 +280,12 @@ final class SegmentView implements ReadCache.Resource {
             boolean uncached = bypass;
             if (uncached) ProcessMetrics.tailUncachedRetries.increment();
             else ProcessMetrics.tailNewBytes.add(length - base);
-            if (uncached || bytes == null) {
-                ProcessMetrics.tailRequestedBytes.add(length - base);
-                bytes = uncached ? file.uncached(base, length) : file.buffered(base, length);
-            }
+            ProcessMetrics.tailRequestedBytes.add(length - base);
+            byte[] bytes = uncached ? file.uncached(base, length) : file.buffered(base, length);
             ProcessMetrics.tailReturnedBytes.add(bytes.length);
             boolean shortRead = bytes.length < length - base;
             if (!uncached && shortRead) ProcessMetrics.tailShortReads.increment();
             var progress = decode(bytes, bytes.length);
-            bytes = null;
             decoded = base + progress.consumed();
             // A record that extends past L is still arriving and is read normally next time; anything else that failed
             // inside L, or a read shorter than L, must not be served from a cache again.

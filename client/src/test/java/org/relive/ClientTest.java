@@ -39,7 +39,7 @@ public class ClientTest {
     private ReliveClientConfig config(long segmentBytes, int prepareTimeoutMillis) {
         var database = new ReliveClientConfig.Database("dynamodb", "unused", "ns", URI.create("http://127.0.0.1:1"), "us-east-1", null, null, null, 2000, 2);
         return new ReliveClientConfig(temporary.getRoot().toPath(), "demo", List.of("a", "b"), database, 12, 500,
-                SegmentFormat.MAX_PAYLOAD_BYTES, segmentBytes, prepareTimeoutMillis, 64 << 20, 256 * 1024, null,
+                SegmentFormat.MAX_PAYLOAD_BYTES, segmentBytes, ReliveClientConfig.DEFAULT_SEGMENT_ROWS, prepareTimeoutMillis, 64 << 20, 256 * 1024, null,
                 ReliveClientConfig.Maintenance.DEFAULTS);
     }
 
@@ -49,15 +49,6 @@ public class ClientTest {
 
     private long count(Layout.State state) throws IOException {
         return layout().segments().stream().filter(segment -> segment.state() == state).count();
-    }
-
-    /** Waits for background work, such as a spare's preparation, to reach an observable state. */
-    private static void await(String what, java.util.concurrent.Callable<Boolean> condition) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!condition.call()) {
-            if (System.nanoTime() > deadline) fail("Timed out waiting for " + what);
-            Thread.sleep(10);
-        }
     }
 
     /** Writes rows of about 2 KB until the client has rotated {@code rotations} times; returns the keys written. */
@@ -81,7 +72,7 @@ public class ClientTest {
         var list = scans.length == 0 ? List.of(new Protocol.Scan(null, false, null, false, false, 0)) : List.of(scans);
         var found = new ArrayList<Protocol.Entry>();
         client.stream("a", new Protocol.Read(ts, list), new ReliveClient.ReadSink() {
-            @Override public void begin(long observed, int count) { assertEquals(ts, observed); assertEquals(list.size(), count); }
+            @Override public void begin(long readTs, int count) { assertEquals(ts, readTs); assertEquals(list.size(), count); }
             @Override public void entry(int scan, Protocol.Entry entry) { found.add(entry); }
         });
         return found;
@@ -96,7 +87,6 @@ public class ClientTest {
         for (var event : store.events(shard, 0, store.head(shard).generation())) layout = layout.apply(event);
         return layout;
     }
-
     @Test public void writesAreVisibleToOtherClientsWhenTheyReturn() throws Exception {
         try (var writer = client(); var reader = client()) {
             writer.write("a", write("01", 5, "aa"));
@@ -172,15 +162,17 @@ public class ClientTest {
         }
     }
 
-    @Test public void readyFilesAreSkippedUntilActivated() throws Exception {
-        try (var writer = client(); var reader = client()) {
+    @Test public void cachedReadyFilesAreReadEvenBeforeTheirActivation() throws Exception {
+        try (var writer = client()) {
             writer.write("a", write("01", 5, "aa"));
-            // A registered file that does not even exist is never read while READY; once ACTIVE it must be read.
             var ghost = UUID.randomUUID();
             store.land(shard, new LayoutEvent.Ready(UUID.randomUUID(), ghost, "ghost", 1));
-            assertEquals(List.of(new Protocol.Entry("01", 5, "aa")), read(reader, 9));
-            store.land(shard, new LayoutEvent.Rotate(UUID.randomUUID(), "ghost", List.of(), ghost, 2));
-            assertThrows(IOException.class, () -> read(reader, 9));
+            store.location = "cold-reader";
+            try (var reader = client()) {
+                // This cold layout has no prior absence evidence. Only the fresh-head query may skip the READY file.
+                assertEquals(List.of(new Protocol.Entry("01", 5, "aa")), read(reader, 9));
+                assertThrows(IOException.class, () -> read(reader, 9));
+            } finally { store.location = store; }
         }
     }
 
@@ -268,29 +260,31 @@ public class ClientTest {
     }
 
     @Test public void aFailedPreparationFailsTheWriteWithoutWritingAndIsRetried() throws Exception {
+        var storage = storage();
+        assertTrue(storage.toFile().setWritable(false));
         try (var client = client()) {
-            var storage = storage();
-            assertTrue(storage.toFile().setWritable(false));
-            try {
-                org.junit.Assume.assumeFalse("file permissions do not apply", Files.isWritable(storage));
-                var failure = assertThrows(IOException.class, () -> client.write("a", write("01", 5, "aa")));
-                assertTrue(failure.getMessage(), failure.getMessage().contains("nothing was written"));
-            } finally {
-                assertTrue(storage.toFile().setWritable(true));
-            }
+            org.junit.Assume.assumeFalse("file permissions do not apply", Files.isWritable(storage));
+            // Opening prepared nothing; the first append retries the preparation and reports its failure.
+            var failure = assertThrows(IOException.class, () -> client.write("a", write("01", 5, "aa")));
+            assertTrue(failure.getMessage(), failure.getMessage().contains("nothing was written"));
+            assertTrue(storage.toFile().setWritable(true));
             client.write("a", write("02", 5, "bb"));
-            assertEquals(1, client.stats().preparationFailures());
+            assertTrue(client.stats().preparationFailures() >= 1);
             assertEquals(List.of(new Protocol.Entry("02", 5, "bb")), read(client, 9));
+        } finally {
+            assertTrue(storage.toFile().setWritable(true));
         }
     }
 
     @Test public void aSlowPreparationTimesOutWithoutWritingAndLaterBecomesTheSpare() throws Exception {
-        var impatient = config(1 << 20, 100);
-        store.delay(LayoutEvent.Ready.class, 600);
+        var impatient = config(1 << 20, 6_500);
+        store.delay(LayoutEvent.Ready.class, 2_500);
         try (var client = ReliveClient.openExisting(impatient, store)) {
             var failure = assertThrows(IOException.class, () -> client.write("a", write("01", 5, "aa")));
             assertTrue(failure.getMessage(), failure.getMessage().contains("prepare_timeout_ms"));
-            await("the slow preparation", () -> count(Layout.State.READY) == 1);
+            assertEquals(1, client.stats().timings().get("initial_activation_wait")[1]);
+            assertEquals(0, count(Layout.State.ACTIVE));
+            TestBounds.await("the slow preparation", () -> count(Layout.State.READY) == 1);
             // The finished preparation is used; no second file is created for this write.
             client.write("a", write("02", 5, "bb"));
             assertEquals(1, count(Layout.State.ACTIVE));
@@ -401,18 +395,19 @@ public class ClientTest {
         }
     }
 
-    @Test public void readsShareOneHeadReadThatStartedAfterThem() throws Exception {
+    @Test public void concurrentReadsReuseAYoungLayout() throws Exception {
         try (var client = client()) {
             client.write("a", write("01", 5, "aa"));
+            TestBounds.await("the spare", () -> count(Layout.State.READY) == 1);
             long before = store.heads;
             var pool = Executors.newFixedThreadPool(8);
             try {
-                var calls = new ArrayList<Future<Integer>>();
-                for (int i = 0; i < 40; i++) calls.add(pool.submit(() -> read(client, 9).size()));
-                for (var call : calls) assertEquals(1, (int) call.get(20, TimeUnit.SECONDS));
+                var calls = new ArrayList<Future<List<Protocol.Entry>>>();
+                for (int i = 0; i < 40; i++) calls.add(pool.submit(() -> read(client, 9)));
+                for (var call : calls) assertEquals(List.of(new Protocol.Entry("01", 5, "aa")), call.get(20, TimeUnit.SECONDS));
             } finally { pool.shutdownNow(); }
-            // Each query waits for at most its own and one earlier head read; far fewer than one per query.
-            assertTrue("heads " + (store.heads - before), store.heads - before <= 80);
+            // Queries reuse the young layout; allow a periodic refresh or an in-flight preparation to finish.
+            assertTrue("heads " + (store.heads - before), store.heads - before <= 2);
         }
     }
 
@@ -436,7 +431,6 @@ public class ClientTest {
         return layout().segments().stream().filter(segment -> lower.equals(segment.lower())).findFirst().orElseThrow();
     }
 
-    /** Moves a segment's file away, so any read that opens it fails. */
     /**
      * Makes a segment's file unavailable to this process: renamed, and its writer's shared read descriptor, which
      * outlives the writer, forgotten, as in a process that never wrote it.
@@ -462,9 +456,9 @@ public class ClientTest {
     }
 
     @Test public void anActiveSegmentIsReadBeyondTheKeysItHeldEarlier() throws Exception {
-        try (var writer = client(); var reader = client()) {
+        try (var writer = client(); var reader = ReliveClient.openExisting(config(1 << 20), store, true)) {
             for (int key = 0x10; key <= 0x20; key++) writer.write("a", write("%02x".formatted(key), 3, "aa"));
-            await("the spare", () -> count(Layout.State.READY) == 1);
+            TestBounds.await("the spare", () -> count(Layout.State.READY) == 1);
             // The reader decodes the active segment while it holds keys 10..20 only.
             assertEquals(17, read(reader, 9).size());
             assertEquals(List.of(), read(reader, 9, point("90")));
@@ -529,17 +523,14 @@ public class ClientTest {
         }
     }
 
-    @Test public void segmentDescriptorsWithoutKeyBoundsAreAlwaysRead() throws Exception {
+    @Test public void oversizedSegmentKeysLeaveTheirBoundsUnbounded() throws Exception {
         var id = UUID.randomUUID();
-        long length = landActive(id, "earlier", new SortedRun.Row("15", 5, "aa"));
-        var seal = new LayoutEvent.Seal(UUID.randomUUID(), "earlier", List.of(new LayoutEvent.Sealed(id, length, 1, 5, 5, "15", "15")), 3);
-        // A seal published before segments carried key bounds.
-        String current = seal.encode(), earlier = current.replace(",\"lower\":\"15\",\"upper\":\"15\"", "");
-        assertNotEquals(current, earlier);
-        store.land(shard, LayoutEvent.decode(earlier));
-        assertNull(layout().segment(id).lower());
+        String key = "15".repeat(1025);
+        long length = landActive(id, "fixture", new SortedRun.Row(key, 5, "aa"));
+        store.land(shard, new LayoutEvent.Seal(UUID.randomUUID(), "fixture",
+                List.of(new LayoutEvent.Sealed(id, length, 1, 5, 5, null, null)), 3));
         try (var reader = client()) {
-            assertEquals(List.of(new Protocol.Entry("15", 5, "aa")), read(reader, 9, point("15")));
+            assertEquals(List.of(new Protocol.Entry(key, 5, "aa")), read(reader, 9, point(key)));
             assertEquals(List.of(), read(reader, 9, point("90")));
             assertEquals(2, reads(reader, "candidate_sealed"));
             assertEquals(List.of(), read(reader, 4, point("90")));
@@ -557,16 +548,42 @@ public class ClientTest {
         }
     }
 
+    @Test public void openingAClientPreparesOneEmptySegmentAndClosingSealsIt() throws Exception {
+        UUID prepared;
+        try (var client = client()) {
+            TestBounds.await("the primed spare", () -> count(Layout.State.READY) == 1);
+            prepared = layout().segments().stream().filter(Layout.Segment::ready).findFirst().orElseThrow().id();
+            assertEquals("no write was sent", 0, client.stats().writes());
+        }
+        var sealed = layout().segment(prepared);
+        assertNotNull(sealed);
+        assertTrue(sealed.toString(), sealed.sealed());
+        assertTrue(sealed.empty());
+    }
+
     @Test public void ordinaryAppendsTouchNoMetadata() throws Exception {
         try (var writer = client()) {
             writer.write("a", write("01", 1, "aa"));
-            await("the spare", () -> count(Layout.State.READY) == 1);
-            long appends = store.appends, heads = store.heads, publications = writer.stats().publications();
+            // The primed spare became active; the replacement spare is registered. Wait until no publication is in flight.
+            TestBounds.await("the replacement spare", () -> count(Layout.State.ACTIVE) == 1 && count(Layout.State.READY) == 1);
+            long appends, heads, publications;
+            for (int attempt = 0; ; attempt++) {
+                appends = store.appends;
+                heads = store.heads;
+                publications = writer.stats().publications();
+                Thread.sleep(50);
+                if (appends == store.appends && heads == store.heads
+                        && publications == writer.stats().publications()) break;
+                assertTrue("publications settle before the appends", attempt < 20);
+            }
+            long refreshes = TestBounds.layoutRefreshes();
             for (int i = 0; i < 50; i++) writer.write("a", write(key(i), 2, "bb"));
-            assertEquals(appends, store.appends);
-            assertEquals(heads, store.heads);
+            assertEquals("appends " + appends + " -> " + store.appends, appends, store.appends);
             assertEquals(publications, writer.stats().publications());
             assertEquals(0, writer.stats().rotations());
+            // The background refresh may read the head on its own schedule; no append caused one.
+            assertTrue("head reads " + heads + " -> " + store.heads + " over " + (TestBounds.layoutRefreshes() - refreshes) + " refreshes",
+                    store.heads - heads <= TestBounds.layoutRefreshes() - refreshes);
         }
     }
 

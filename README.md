@@ -1,24 +1,16 @@
 # Relive
 
-Relive is a serverless, versioned, ordered key-value index for real-time lakehouses fed by ordered CDC. There is no Relive server: an embedded client in each caller process appends to its own segments on a shared NFS filesystem (CFS/EFS) and registers them in a DynamoDB metadata table. Any number of clients read and write the same index concurrently. A separate maintenance job, run on short-lived compute, turns sealed segments into SSTs and lowers them to object storage.
+Relive is an embedded, versioned ordered key-value index for real-time lakehouses. Clients append to segments on shared NFS storage, coordinate through DynamoDB, and read across segments and SSTs. A separate maintenance job flushes sealed segments and lowers SSTs to object storage.
 
-- **Versioned.** Every entry is `(key, ts, value)`. A read at `ts` returns, per key, the newest version at or below `ts`; a null value is a tombstone.
-- **Durable on acknowledgement.** A write returns after the record holding it, which concurrent writes of the same client may share, is forced to its segment. Every fresh read issued afterwards, by any client, sees it. A read may instead name the writes it depends on (`after`), or accept a recent prefix (`observed`: one bound per active segment, fixed from what the host already knows, never extended during the read), to skip metadata requests.
-- **Caller-owned transactions.** Timestamps, commit decisions and safe read points come from the caller.
+- Reads select the newest version at or below the caller's timestamp; null values are tombstones.
+- Writes are durable when acknowledged and visible to subsequent reads at the appropriate timestamp.
+- The caller owns transactions, commit decisions and safe read points.
 
-See [architecture](docs/architecture.md) and the [storage format](docs/format.md).
-
-## Modules
-
-| Module | Artifact | Role |
-| --- | --- | --- |
-| `client` | `relive-client.jar`, `relive-client-cli.jar` | Embedded read/write library, the maintenance round, and a one-operation CLI |
-| `compactor` | `relive-compactor.jar` | Self-contained maintenance job, one round per start |
-| `scripts` | `run_maintenance.py` | Local scheduler that starts the job like short-lived compute |
+See [architecture](docs/architecture.md) for semantics and operational limits, and [storage format](docs/format.md) for encoding.
 
 ## Build
 
-JDK 17 and Maven 3.9:
+Requires JDK 17 and Maven 3.9. Linux x86-64 builds also use GCC and the JDK headers for native I/O.
 
 ```bash
 mvn -DskipITs install  # unit tests; installs relive-client for embedding
@@ -26,13 +18,15 @@ mvn -DskipITs install  # unit tests; installs relive-client for embedding
 
 ## Run
 
-Start a DynamoDB endpoint. For development, use [DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.html):
+Start a DynamoDB endpoint, such as [DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.html):
 
 ```bash
 java -Djava.library.path=DynamoDBLocal_lib -jar DynamoDBLocal.jar -sharedDb -dbPath DATA_DIR -port 8000
 ```
 
-Mount CFS/EFS as a writable, hard NFSv4 mount with ordinary attribute and lookup caching. The client rejects `soft`, `noac`, `lookupcache=none` and `actimeo=0`. Segments written by the reading process are read through the page cache up to their writer's durable end; others are read with exact `O_DIRECT` reads through a bundled native library (Linux x86-64, glibc 2.28 or later; `-Drelive.native.disabled=true` turns it off). Without it, reads use Java `O_DIRECT` aligned to the mount's block size; mount with `bsize=4096` to keep those small. Then adapt [config/client.yaml](config/client.yaml): `cfs_root` is an existing empty directory on that mount, `shards` are the index's shard IDs, `metastore` names the endpoint, table, namespace and credential variables, and `object_store` names the bucket for level-1 SSTs.
+Use a writable, hard NFSv4 mount with ordinary attribute and lookup caching. The client rejects `soft`, `noac`, `lookupcache=none` and `actimeo=0`. The [I/O paths](docs/architecture.md#visibility-assumptions) describe native reads and the Java fallback; `-Drelive.skipNative` builds without native I/O, and `-Drelive.native.disabled=true` disables it at runtime.
+
+Copy [config/client.yaml](config/client.yaml) and set the existing `cfs_root` directory, shards, metadata endpoint and namespace, object bucket, and credential environment-variable names. Export the credentials before running:
 
 ```bash
 CLI=client/build/relive-client-cli.jar
@@ -52,20 +46,21 @@ var config = ReliveClientConfig.load(Path.of("client.yaml"));
 ReliveClient.initialize(config);
 try (var client = ReliveClient.open(config)) {
     client.write("default", new Protocol.Write(List.of(new Protocol.Mutation("0a01", 5, "ff"))));
-    var ack = client.write("default", new Protocol.Write(List.of(new Protocol.Mutation("0a01", 6, "fe"))));
-    client.stream("default", new Protocol.Read(5, List.of(scan)), sink);                    // fresh
-    client.stream("default", new Protocol.Read(6, List.of(scan)), sink,
-            Protocol.Consistency.after(ack.dependency()));                                   // sees that write
+    var point = new Protocol.Scan("0a01", true, "0a01", true, false, 1);
+    client.stream("default", new Protocol.Read(5, List.of(point)), new ReliveClient.ReadSink() {
+        public void begin(long ts, int scans) {}
+        public void entry(int scan, Protocol.Entry entry) { System.out.println(entry); }
+    });
 }
 ```
 
-Closing a client seals its segments. `ReliveClient.processStats()` reports the process-wide read cache, tail reads, layout cache and metadata requests by operation.
+The first write waits 5.2 seconds after its segment registration is confirmed. Later spares prepare in the background. Closing seals the client's segments. `ReliveClient.openReader` skips writer preparation and rejects writes. `ReliveClient.processStats()` reports shared cache, tail-read and metadata metrics.
 
 ## Maintenance
 
-Each start of `relive-compactor.jar` runs one round and exits. The round takes each shard's lease, flushes sealed segments to level-0 SSTs, lowers level-0 SSTs to object storage, records the files each publication replaced, writes layout checkpoints, and prints one JSON report per shard; it exits with status 1 if a shard failed. Options: `--shard ID` (repeatable), `--temporary DIR`, `--no-flush`, `--no-lower`, `--no-checkpoint`, `--plan-collection` (report which replaced files a collector could delete and why). Limits come from the `maintenance` section of the configuration.
+`relive-compactor.jar` runs one round, prints one JSON report per shard and exits; a shard failure produces exit status 1. Options include `--shard ID`, `--temporary DIR`, `--no-flush`, `--no-lower`, `--no-checkpoint` and `--plan-collection`. Limits come from the configuration's `maintenance` section.
 
-Start it from any scheduler: a cron job, a managed timer that launches a function or one-off container, or an event source that passes the affected `--shard`. Repeated, overlapping or missed starts are safe; later rounds do any remaining work. Locally, `scripts/run_maintenance.py` imitates short-lived compute: it starts a fresh JVM per round with a heap limit, a private temporary directory, a wall-clock limit enforced with `SIGKILL`, optional overlap and random kills, and logs each round as one JSON line:
+Use a scheduler to invoke the job, or the bundled Python runner for periodic launches with process and resource limits:
 
 ```bash
 scripts/run_maintenance.py --jar compactor/build/relive-compactor.jar --config client.yaml \
@@ -83,7 +78,7 @@ RELIVE_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 AWS_ACCESS_KEY_ID=local AWS_SECRE
 RELIVE_IT_CFS_ROOT=/mnt/cfs/relive-it mvn -pl client verify   # integration tests
 ```
 
-Unit tests cover the segment format and torn tails, local durable ends and their failure cases, scripted cached sizes, page caches and servers for uncached and observed tail reads, the shared layout cache (catch-up, checkpoint recovery after missing events, stale refreshes, failures, coalescing), read dependencies, retirement records and collection plans, the segment lifecycle and its layout events, file statistics and the pruning of files before they are opened, client writes and reads, group commit (shared records, whole writes within record limits, failed forces and unavailable rotations reaching exactly the writes of their record), rotations with unknown or unavailable publications, failed or slow spare preparation, failed appends, and maintenance under contention, unknown outcomes, lost leases, failed uploads, corrupt inputs and concurrent layout changes, including parallel against serial flushes, reads across output boundaries and lowering batches bounded by their level-0 bytes. The integration tests run the metadata protocol, clients, rotations and maintenance against DynamoDB and the mounted filesystem. Without `RELIVE_IT_CFS_ROOT` they use a local temporary directory. Optional variables:
+Integration tests exercise metadata publication, cross-client visibility, rotation and maintenance. Without `RELIVE_IT_CFS_ROOT`, they use a local temporary directory and do not validate NFS behavior. Optional variables:
 
 - `RELIVE_IT_PEER_ROOT`: the same directory through a second, independently cached mount (for example `nosharecache`). Readers on it must see every acknowledged write, also across rotations.
 - `RELIVE_IT_COS_BUCKET`: lowers to a real COS bucket. The test removes the objects it uploads.

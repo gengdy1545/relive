@@ -48,16 +48,16 @@ public class LayoutTest {
         assertThrows(IllegalArgumentException.class, () -> new LayoutEvent.Sealed(a, 64, 0, 0, 0, null, null));
     }
 
-    @Test public void segmentKeyBoundsAreOptionalButValidWhenPresent() {
+    @Test public void segmentKeyBoundsRequireExplicitFieldsAndValidateNonNullValues() {
         UUID a = UUID.randomUUID();
         var seal = seal("w", new LayoutEvent.Sealed(a, 64, 5, 1, 9, "01", "09"));
         String bounds = ",\"lower\":\"01\",\"upper\":\"09\"";
         assertTrue(seal.encode().contains(bounds));
-        // Metadata written before segments carried key bounds decodes without them; every other field stays required.
-        var earlier = (LayoutEvent.Seal) LayoutEvent.decode(seal.encode().replace(bounds, ""));
-        assertEquals(new LayoutEvent.Sealed(a, 64, 5, 1, 9, null, null), earlier.sealed().get(0));
+        // Every descriptor field is required, including nullable key bounds.
+        for (String field : List.of(",\"lower\":\"01\"", ",\"upper\":\"09\""))
+            assertThrows(IllegalArgumentException.class, () -> LayoutEvent.decode(seal.encode().replace(field, "")));
         assertThrows(IllegalArgumentException.class, () -> LayoutEvent.decode(seal.encode().replace("\"rows\":5,", "")));
-        // An omitted bound is an explicit null, never an empty key.
+        // An unbounded side is an explicit null, never a missing field or an empty key.
         var open = seal("w", new LayoutEvent.Sealed(a, 64, 5, 1, 9, null, "09"));
         assertTrue(open.encode().contains("\"lower\":null"));
         assertEquals(open, LayoutEvent.decode(open.encode()));
@@ -69,11 +69,13 @@ public class LayoutTest {
         assertThrows(IllegalArgumentException.class, () -> LayoutEvent.decode(seal.encode().replace("\"lower\":\"01\"", "\"lower\":\"10\"")));
         assertThrows(IllegalArgumentException.class, () -> LayoutEvent.decode(seal.encode().replace("\"lower\":\"01\"", "\"lower\":7")));
 
-        // Checkpoints carry the bounds, and pages without them restore a layout that keeps the segment unbounded.
+        // Checkpoints enforce the same fields as events.
         var layout = Layout.EMPTY.apply(ready(a, "w")).apply(rotate("w", a)).apply(seal);
         assertEquals("09", Layout.fromLines(layout.lines()).segment(a).upper());
-        var lines = layout.lines().stream().map(line -> line.replace(bounds, "")).toList();
-        assertNull(Layout.fromLines(lines).segment(a).lower());
+        for (String field : List.of(",\"lower\":\"01\"", ",\"upper\":\"09\"")) {
+            var lines = layout.lines().stream().map(line -> line.replace(field, "")).toList();
+            assertThrows(IllegalArgumentException.class, () -> Layout.fromLines(lines));
+        }
         // Only sealed segments with records carry bounds.
         assertThrows(IllegalArgumentException.class, () -> new Layout.Segment(a, "w", Layout.State.ACTIVE, 1, 2, 0, -1, 0, 0, 0, "01", null));
     }

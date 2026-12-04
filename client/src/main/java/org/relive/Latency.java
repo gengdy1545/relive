@@ -17,9 +17,12 @@ final class Latency {
     private final AtomicLongArray fine = new AtomicLongArray(FINE_SLOTS);
     private final AtomicLong maximum = new AtomicLong();
 
-    void record(long nanos) {
+    void record(long nanos) { record(nanos, true); }
+
+    void record(long nanos, boolean completed) {
         long micros = Math.max(0, nanos) / 1000;
         counts.incrementAndGet(0);
+        if (!completed) counts.incrementAndGet(1);
         counts.addAndGet(3, micros);
         counts.incrementAndGet(4 + Math.min(31, micros == 0 ? 0 : 64 - Long.numberOfLeadingZeros(micros - 1)));
         long value = Math.max(0, nanos);

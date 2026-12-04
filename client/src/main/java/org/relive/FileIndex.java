@@ -12,32 +12,32 @@ import java.util.function.Function;
  * generations; it adds no rule for when a layout is current.
  *
  * <p>Descriptors only exclude files that cannot hold a visible row: a key range disjoint from the scan, or a smallest
- * timestamp above the read timestamp. A missing bound excludes nothing on its side. ACTIVE segments are always
- * candidates: their writers append without changing the layout, so no statistic observed before the query bounds them.
- * READY segments and SEALED ones without records hold nothing and are never candidates.
+ * timestamp above the read timestamp. A missing bound excludes nothing on its side. READY and ACTIVE segments are
+ * growing candidates: a cached layout may still show READY after its writer activated it and acknowledged writes.
+ * Their statistics cannot exclude them; only SEALED segments without records are omitted.
  */
 final class FileIndex {
-    private final List<Layout.Segment> active;
+    private final List<Layout.Segment> growing;
     private final Intervals<Layout.Segment> sealed;
     private final Intervals<Layout.Run> level0;
     /** Nonoverlapping, so ordered by both bounds. */
     private final Layout.Run[] level1;
 
     FileIndex(Layout layout) {
-        var active = new ArrayList<Layout.Segment>();
+        var growing = new ArrayList<Layout.Segment>();
         var sealed = new ArrayList<Layout.Segment>();
         for (var segment : layout.segments()) {
-            if (segment.active()) active.add(segment);
+            if (segment.ready() || segment.active()) growing.add(segment);
             else if (segment.sealed() && !segment.empty()) sealed.add(segment);
         }
-        this.active = List.copyOf(active);
+        this.growing = List.copyOf(growing);
         this.sealed = new Intervals<>(sealed, Layout.Segment::lower, Layout.Segment::upper);
         this.level0 = new Intervals<>(layout.level0(), Layout.Run::lower, Layout.Run::upper);
         this.level1 = layout.level1().toArray(Layout.Run[]::new);
         java.util.Arrays.sort(this.level1, Comparator.comparing(Layout.Run::lower));
     }
 
-    List<Layout.Segment> active() { return active; }
+    List<Layout.Segment> growing() { return growing; }
     int sealedFiles() { return sealed.size(); }
     int level0Files() { return level0.size(); }
     int level1Files() { return level1.length; }

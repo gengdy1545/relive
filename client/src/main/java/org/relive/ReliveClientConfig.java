@@ -14,22 +14,25 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Configuration for the embedded client and its metadata connection. Three sizes are independent: a request's
- * record ({@code maxRecordBytes}, within the format's 8 MiB), the length at which a segment rotates
- * ({@code segmentBytes}) and the size of an SST written by maintenance ({@link Maintenance#sstBytes}).
+ * Configuration for the embedded client and its metadata connection. Whole records are limited by
+ * {@code maxRecordBytes}; a segment rotates at either {@code segmentRows} or {@code segmentBytes}.
+ * Maintenance sets its output size separately through {@link Maintenance#sstBytes}.
  */
 public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
                                  int publicationAttempts, int fileVisibilityTimeoutMillis, int maxRecordBytes,
-                                 long segmentBytes, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
+                                 long segmentBytes, long segmentRows, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
                                  ObjectStorage objectStore, Maintenance maintenance, Reads reads) {
     public static final long MIB = 1L << 20;
+    public static final long DEFAULT_SEGMENT_ROWS = 1_200_000, DEFAULT_SEGMENT_BYTES = 256 * MIB;
+    /** Minimum preparation budget beyond the mandatory READY wait. */
+    static final long PREPARATION_ALLOWANCE_MS = 1000;
 
     /** Every setting but {@code reads}, which takes its defaults. */
     public ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
                               int publicationAttempts, int fileVisibilityTimeoutMillis, int maxRecordBytes,
-                              long segmentBytes, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
+                              long segmentBytes, long segmentRows, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
                               ObjectStorage objectStore, Maintenance maintenance) {
-        this(cfsRoot, index, shards, metastore, publicationAttempts, fileVisibilityTimeoutMillis, maxRecordBytes, segmentBytes,
+        this(cfsRoot, index, shards, metastore, publicationAttempts, fileVisibilityTimeoutMillis, maxRecordBytes, segmentBytes, segmentRows,
                 prepareTimeoutMillis, readCacheBytes, readAheadBytes, objectStore, maintenance, Reads.DEFAULTS);
     }
 
@@ -38,56 +41,35 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
      * <ul>
      *   <li>{@code tailReads}: {@code adaptive} takes the durable end of a writer in this process and reads it through
      *   the page cache, and reads other segments exactly with uncached reads; {@code uncached} keeps the block-aligned
-     *   uncached reads of earlier versions for every active segment.</li>
-     *   <li>{@code sameMount}: {@code page_cache} lets adaptive fresh reads of a writer in another process of this host
+     *   uncached reads for every growing segment.</li>
+     *   <li>{@code sameMount}: {@code page_cache} lets adaptive reads of a writer in another process of this host
      *   that uses the same mount superblock take this host's file size and page cache instead of an uncached read;
      *   {@code direct} reads them uncached like any other process's.</li>
-     *   <li>{@code layoutCache}: {@code process} shares layouts among the process's clients of one index; {@code client}
-     *   keeps one per client.</li>
-     *   <li>{@code layoutRefreshMillis}: period of background layout refreshes of a shared layout; 0 disables them.</li>
-     *   <li>{@code layoutMaxAgeMillis} (A): the oldest layout, by the start of its head read, that a read may begin on;
-     *   observed reads ask for at most this.</li>
      *   <li>{@code queryMaxMillis} (Q): a read that runs longer fails instead of returning rows.</li>
      *   <li>{@code retiredGraceMillis} (G) and {@code clockSkewMillis} (ε): a file replaced by a published event stays
-     *   readable for G after the publication, which must exceed A + Q + ε for a read that began on the last layout
+     *   readable for G after the publication, which must exceed A + Q + ε, where A is the index-level
+     *   {@link MetaStore#LAYOUT_MAX_AGE_MS}, for a read that began on the last layout
      *   listing it.</li>
      *   <li>{@code layoutCacheBytes}: the process's shared layouts, by estimated heap size, beyond which the least recently
      *   used other shards drop theirs; layouts that running reads hold are not freed. The largest value among the
      *   process's clients applies.</li>
      * </ul>
      */
-    public record Reads(String tailReads, String sameMount, String layoutCache, long layoutRefreshMillis,
-                        long layoutMaxAgeMillis, long queryMaxMillis, long retiredGraceMillis, long clockSkewMillis,
-                        long layoutCacheBytes) {
-        public static final Reads DEFAULTS = new Reads("adaptive", "direct", "process", 0, 60_000, 600_000, 900_000, 5_000, 1L << 30);
+    public record Reads(String tailReads, String sameMount, long queryMaxMillis,
+                        long retiredGraceMillis, long clockSkewMillis, long layoutCacheBytes) {
+        public static final Reads DEFAULTS = new Reads("adaptive", "direct", 600_000, 900_000, 5_000, 1L << 30);
 
         public Reads {
             if (!java.util.Set.of("adaptive", "uncached").contains(tailReads) || !java.util.Set.of("direct", "page_cache").contains(sameMount)
-                    || !java.util.Set.of("process", "client").contains(layoutCache)
-                    || layoutRefreshMillis < 0 || layoutRefreshMillis > 3_600_000 || layoutMaxAgeMillis < 0
-                    || layoutMaxAgeMillis > 3_600_000 || queryMaxMillis < 1_000 || queryMaxMillis > 86_400_000
+                    || queryMaxMillis < 1_000 || queryMaxMillis > 86_400_000
                     || clockSkewMillis < 0 || clockSkewMillis > 600_000 || layoutCacheBytes < MIB)
                 throw new IllegalArgumentException("Invalid read settings");
-            if (retiredGraceMillis <= layoutMaxAgeMillis + queryMaxMillis + clockSkewMillis)
-                throw new IllegalArgumentException("retired_grace_ms must exceed layout_max_age_ms + query_max_ms + clock_skew_ms");
-        }
-
-        /** As above with the default layout cache budget. */
-        public Reads(String tailReads, String sameMount, String layoutCache, long layoutRefreshMillis, long layoutMaxAgeMillis,
-                     long queryMaxMillis, long retiredGraceMillis, long clockSkewMillis) {
-            this(tailReads, sameMount, layoutCache, layoutRefreshMillis, layoutMaxAgeMillis, queryMaxMillis, retiredGraceMillis,
-                    clockSkewMillis, 1L << 30);
-        }
-
-        /** As above with the default same-mount reads, grace, skew and layout cache budget. */
-        public Reads(String tailReads, String layoutCache, long layoutRefreshMillis, long layoutMaxAgeMillis, long queryMaxMillis) {
-            this(tailReads, "direct", layoutCache, layoutRefreshMillis, layoutMaxAgeMillis, queryMaxMillis,
-                    Math.max(900_000, layoutMaxAgeMillis + queryMaxMillis + 5_000 + 1), 5_000, 1L << 30);
+            if (retiredGraceMillis <= MetaStore.LAYOUT_MAX_AGE_MS + queryMaxMillis + clockSkewMillis)
+                throw new IllegalArgumentException("retired_grace_ms must exceed the index layout maximum age + query_max_ms + clock_skew_ms");
         }
 
         boolean adaptive() { return tailReads.equals("adaptive"); }
         boolean pageCacheOnSameMount() { return adaptive() && sameMount.equals("page_cache"); }
-        boolean shared() { return layoutCache.equals("process"); }
     }
 
     public ReliveClientConfig {
@@ -97,9 +79,15 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
         if (metastore == null || publicationAttempts < 1 || publicationAttempts > 100
                 || fileVisibilityTimeoutMillis < 1 || fileVisibilityTimeoutMillis > 120_000)
             throw new IllegalArgumentException("Invalid publication or file visibility settings");
+        // durable already includes the magic header. Before the final record it is at most segmentBytes - 1;
+        // adding one maximum record must still fit the maintenance reader's complete-segment limit.
         if (maxRecordBytes < 64 * 1024 || maxRecordBytes > SegmentFormat.MAX_PAYLOAD_BYTES || segmentBytes < 64 * 1024
-                || segmentBytes > 1024 * MIB || prepareTimeoutMillis < 1 || prepareTimeoutMillis > 600_000)
-            throw new IllegalArgumentException("Invalid record, segment or preparation settings");
+                || segmentRows < 1 || segmentRows > Long.MAX_VALUE - SegmentFormat.MAX_ROWS + 1
+                || segmentBytes > SegmentFormat.MAX_SEGMENT_BYTES - maxRecordBytes - SegmentFormat.OVERHEAD + 1)
+            throw new IllegalArgumentException("Invalid record or segment limits");
+        if (prepareTimeoutMillis <= MetaStore.READY_WAIT_MS + PREPARATION_ALLOWANCE_MS || prepareTimeoutMillis > 600_000)
+            throw new IllegalArgumentException("prepare_timeout_ms must exceed " + (MetaStore.READY_WAIT_MS + PREPARATION_ALLOWANCE_MS)
+                    + " ms and be at most 600000 ms");
         if (readCacheBytes < 16 * MIB || readAheadBytes < 16 * 1024 || readAheadBytes > 64 * MIB || maintenance == null
                 || reads == null)
             throw new IllegalArgumentException("Invalid cache, read-ahead, maintenance or read settings");
@@ -109,7 +97,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
     public ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
                               int publicationAttempts, int fileVisibilityTimeoutMillis) {
         this(cfsRoot, index, shards, metastore, publicationAttempts, fileVisibilityTimeoutMillis,
-                SegmentFormat.MAX_PAYLOAD_BYTES, 16 * MIB, 30_000, 512 * MIB, 256 * 1024, null, Maintenance.DEFAULTS);
+                SegmentFormat.MAX_PAYLOAD_BYTES, DEFAULT_SEGMENT_BYTES, DEFAULT_SEGMENT_ROWS, 30_000, 512 * MIB, 256 * 1024, null, Maintenance.DEFAULTS);
     }
 
     /** S3-compatible storage for level-1 SSTs; keys are {@code prefix/storage-id/file-id.sst}. */
@@ -182,7 +170,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
         try (var reader = Files.newBufferedReader(path)) {
             var root = settings(new Yaml(new SafeConstructor(options)).load(reader), Set.of(
                     "cfs_root", "index", "shards", "metastore", "publication_attempts", "file_visibility_timeout_ms",
-                    "max_record_bytes", "segment_bytes", "prepare_timeout_ms", "read_cache_bytes", "read_ahead_bytes",
+                    "max_record_bytes", "segment_bytes", "segment_rows", "prepare_timeout_ms", "read_cache_bytes", "read_ahead_bytes",
                     "object_store", "maintenance", "reads"));
             var database = settings(root.get("metastore"), Set.of("backend", "table", "namespace", "endpoint", "region",
                     "access_key_env", "secret_key_env", "session_token_env", "request_timeout_ms", "retries"));
@@ -197,7 +185,8 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
                             optionalString(database, "session_token_env"), integer(database, "request_timeout_ms", 2_000),
                             integer(database, "retries", 2)),
                     integer(root, "publication_attempts", 12), integer(root, "file_visibility_timeout_ms", 5_000),
-                    integer(root, "max_record_bytes", SegmentFormat.MAX_PAYLOAD_BYTES), number(root, "segment_bytes", 16 * MIB),
+                    integer(root, "max_record_bytes", SegmentFormat.MAX_PAYLOAD_BYTES), number(root, "segment_bytes", DEFAULT_SEGMENT_BYTES),
+                    number(root, "segment_rows", DEFAULT_SEGMENT_ROWS),
                     integer(root, "prepare_timeout_ms", 30_000), number(root, "read_cache_bytes", 512 * MIB),
                     integer(root, "read_ahead_bytes", 256 * 1024), objectStorage(root), maintenance(root), reads(root));
         } catch (RuntimeException invalid) {
@@ -265,14 +254,10 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
 
     private static Reads reads(Map<?, ?> root) {
         if (!root.containsKey("reads")) return Reads.DEFAULTS;
-        var values = settings(root.get("reads"), Set.of("tail_reads", "same_mount", "layout_cache", "layout_refresh_ms",
-                "layout_max_age_ms", "query_max_ms", "retired_grace_ms", "clock_skew_ms", "layout_cache_bytes"));
+        var values = settings(root.get("reads"), Set.of("tail_reads", "same_mount", "query_max_ms", "retired_grace_ms", "clock_skew_ms", "layout_cache_bytes"));
         var defaults = Reads.DEFAULTS;
         return new Reads(values.containsKey("tail_reads") ? string(values, "tail_reads") : defaults.tailReads(),
                 values.containsKey("same_mount") ? string(values, "same_mount") : defaults.sameMount(),
-                values.containsKey("layout_cache") ? string(values, "layout_cache") : defaults.layoutCache(),
-                number(values, "layout_refresh_ms", defaults.layoutRefreshMillis()),
-                number(values, "layout_max_age_ms", defaults.layoutMaxAgeMillis()),
                 number(values, "query_max_ms", defaults.queryMaxMillis()),
                 number(values, "retired_grace_ms", defaults.retiredGraceMillis()),
                 number(values, "clock_skew_ms", defaults.clockSkewMillis()),

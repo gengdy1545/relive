@@ -4,12 +4,21 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.relive.MetaStore.IndexCatalog;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -94,4 +103,30 @@ public class InitializationTest {
         assertEquals(1, Set.copyOf(candidates).size());
         assertEquals(Set.of(candidates.get(0).storageId().toString()), directories());
     }
+    @Test @SuppressWarnings("unchecked") public void publishedCatalogsCarryTheirIdentityAndShards() throws Exception {
+        var published = new HashMap<String, AttributeValue>();
+        var client = (DynamoDbClient) Proxy.newProxyInstance(DynamoDbClient.class.getClassLoader(),
+                new Class<?>[]{DynamoDbClient.class}, (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "getItem" -> { return GetItemResponse.builder().item(published).build(); }
+                        case "transactWriteItems" -> { return TransactWriteItemsResponse.builder().build(); }
+                        case "putItem" -> {
+                            var builder = PutItemRequest.builder();
+                            ((Consumer<PutItemRequest.Builder>) args[0]).accept(builder);
+                            published.putAll(builder.build().item());
+                            return PutItemResponse.builder().build();
+                        }
+                        case "close" -> { return null; }
+                        default -> throw new AssertionError("Unexpected SDK operation: " + method.getName());
+                    }
+                });
+        try (var store = new DynamoMetaStore(client, "table", "namespace")) {
+            var candidate = new IndexCatalog("demo", UUID.randomUUID(), List.of("a"));
+            assertEquals(candidate, store.initialize(candidate));
+            assertEquals(candidate.storageId().toString(), published.get("storage_id").s());
+            assertEquals(List.of("a"), published.get("shards").l().stream().map(AttributeValue::s).toList());
+            assertEquals(candidate, store.catalog("demo").orElseThrow());
+        }
+    }
+
 }

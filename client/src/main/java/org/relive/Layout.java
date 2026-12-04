@@ -13,8 +13,9 @@ import java.util.UUID;
 /** Immutable files of a shard at one layout generation. */
 final class Layout {
     /**
-     * READY: prepared and registered, never appended to, so readers skip it. ACTIVE: its writer may append; readers
-     * take its validated prefix. SEALED: ends at its final length and never changes. A flush removes a sealed segment
+     * READY: prepared and registered, not yet activated in this layout. ACTIVE: its writer may append. Readers of
+     * cached layouts treat both as growing because activation can follow the observation. SEALED ends at its final
+     * length and never changes. A flush removes a sealed segment
      * from the layout (RETIRED); its file stays for readers of older layouts.
      */
     enum State { READY, ACTIVE, SEALED }
@@ -22,12 +23,11 @@ final class Layout {
     /**
      * Final length and statistics are set once sealed and are -1, 0 or null before. {@code rows} counts the row copies
      * stored in the records within the final length; {@code lower} and {@code upper} are the smallest and largest of
-     * their keys, inclusive hex, or null when unknown: omitted for a key longer than {@link #MAX_BOUND_CHARS}, or
-     * absent from metadata written before segments carried key bounds.
+     * their keys, inclusive hex, or null for a key longer than {@link #MAX_BOUND_CHARS}.
      */
     record Segment(UUID id, String owner, State state, long readyAt, long activatedAt, long sealedAt,
                    long length, long rows, long minTs, long maxTs,
-                   @Protocol.Optional String lower, @Protocol.Optional String upper) {
+                   String lower, String upper) {
         public Segment {
             if (id == null || owner == null || state == null || (state == State.SEALED) != (length >= 0)
                     || (state != State.SEALED || rows == 0) && (lower != null || upper != null))

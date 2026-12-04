@@ -3,15 +3,18 @@ index: example
 shards: [default]
 publication_attempts: 12
 file_visibility_timeout_ms: 5000
-# Three independent sizes: a record, which holds one or more whole write requests forced together (at most the
-# format's 8 MiB; also the bound on writes queued behind a force), the length at which a segment rotates to its
-# prepared spare, and maintenance's sst_bytes below.
+# A record holds one or more whole write requests forced together (at most the format's 8 MiB).
+# It also bounds writes queued behind a force. Segments rotate after a complete record reaches either threshold;
+# a request's duplicate versions count once. A segment may exceed either threshold by less than one whole record.
 max_record_bytes: 8388608
-segment_bytes: 16777216
-# A write waits at most this long for a spare segment that is still being created and registered.
+segment_rows: 1200000
+# Byte threshold; one complete record may overrun it. The file must still fit the maintenance reader's limit.
+segment_bytes: 268435456
+# Total wait for creating/registering a spare and its 5200 ms post-confirmation wait before activation.
+# Must exceed 6200 ms, leaving more than 1000 ms for preparation; the first segment also waits.
 prepare_timeout_ms: 30000
 # Shared by every client in a process (the largest value among them): open files, decoded segment prefixes and
-# SST blocks. Processes on one node add up; a decoded segment takes about 5x its file size.
+# SST blocks. Query pins can exceed the budget.
 read_cache_bytes: 536870912
 # A scan moving through consecutive SST blocks fetches up to this many bytes of them with one read.
 read_ahead_bytes: 262144
@@ -53,15 +56,13 @@ maintenance:
   max_runtime_ms: 600000
   lease_ms: 60000
   stale_segment_ms: 3600000
-# How reads find segment tails and layouts; the defaults are shown. Fresh reads keep their guarantee with every
-# setting; layout_max_age_ms bounds after(...) and observed reads.
+# Reads include every write acknowledged before the query began. Layouts are shared within the process and
+# expire 5000 ms after their authoritative observation began. Refresh runs every 2500 ms with +/-20% jitter;
+# reads past half the maximum age also request renewal. Missing or expired layouts require successful refresh.
+# READY and ACTIVE candidates use the same strong tail reads. Host suspend is outside the clock-rate assumption.
 # reads:
 #   tail_reads: adaptive          # adaptive: a local writer's durable end, else exact uncached reads; uncached: aligned O_DIRECT for all
 #   same_mount: direct            # page_cache: page cache and cached size for writers in other processes on this superblock
-#   layout_cache: process         # process: one layout per shard shared by the process's clients; client: one per client
-#   layout_refresh_ms: 0          # background refresh period of a shared layout, 0 = only when reads need one
-#                                 # (after/observed reads past half their age limit also renew it in the background)
-#   layout_max_age_ms: 60000      # A: oldest layout an after(...) or observed read may begin on
 #   query_max_ms: 600000          # Q: a read that ends later fails
-#   retired_grace_ms: 900000      # G: replaced files stay this long; must exceed A + Q + clock_skew_ms
+#   retired_grace_ms: 900000      # G: replaced files stay this long; must exceed 5000 ms + Q + clock_skew_ms
 #   clock_skew_ms: 5000           # ε

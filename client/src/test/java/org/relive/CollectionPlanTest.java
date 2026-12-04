@@ -40,12 +40,12 @@ public class CollectionPlanTest {
         var database = new ReliveClientConfig.Database("dynamodb", "unused", "ns", URI.create("http://127.0.0.1:1"), "us-east-1",
                 null, null, null, 2000, 2);
         return new ReliveClientConfig(temporary.getRoot().toPath(), "demo", List.of("a"), database, 12, 500,
-                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 30_000, 64 << 20, 256 * 1024, null, settings(), reads);
+                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 1_000_000, 30_000, 64 << 20, 256 * 1024, null, settings(), reads);
     }
 
-    /** The shortest grace the settings allow: A = 0, Q = 1 s, ε = 0. */
-    private static final ReliveClientConfig.Reads SHORT = new ReliveClientConfig.Reads("adaptive", "direct", "process", 0, 0,
-            1_000, 1_001, 0);
+    /** The shortest grace for the index-wide A = 5 s, Q = 1 s and ε = 0. */
+    private static final ReliveClientConfig.Reads SHORT = new ReliveClientConfig.Reads("adaptive", "direct",
+            1_000, 6_001, 0, ReliveClientConfig.Reads.DEFAULTS.layoutCacheBytes());
 
     private java.nio.file.Path storage() throws IOException {
         return temporary.getRoot().toPath().resolve(store.catalog("demo").orElseThrow().storageId().toString());
@@ -53,10 +53,11 @@ public class CollectionPlanTest {
 
     /** Writes rows from two clients that rotate, then closes them so every segment is sealed. */
     private void writeAndSeal(ReliveClientConfig config) throws IOException {
-        try (var one = ReliveClient.openExisting(config, store, objects); var two = ReliveClient.openExisting(config, store, objects)) {
+        try (var one = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes());
+             var two = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
             for (int i = 0; i < 120; i++) {
                 var client = i % 2 == 0 ? one : two;
-                client.write("a", new Protocol.Write(List.of(new Protocol.Mutation(String.format("%04d", i), 1, "ab".repeat(400)))));
+                client.write(List.of(new Protocol.Mutation(String.format("%04d", i), 1, "ab".repeat(400))));
             }
         }
     }
@@ -109,7 +110,7 @@ public class CollectionPlanTest {
         var early = plan(config);
         assertEquals(0, early.eligible());
         assertTrue(early.protectedByGrace() > 0);
-        Thread.sleep(1_100);
+        Thread.sleep(SHORT.retiredGraceMillis() + 100);
         var late = plan(config);
         assertEquals(early.protectedByGrace(), late.eligible());
         assertEquals(0, late.protectedByGrace());

@@ -41,14 +41,27 @@ public class MaintenanceTest {
     private ReliveClientConfig config(ReliveClientConfig.Maintenance maintenance) {
         var database = new ReliveClientConfig.Database("dynamodb", "unused", "ns", URI.create("http://127.0.0.1:1"), "us-east-1", null, null, null, 2000, 2);
         return new ReliveClientConfig(temporary.getRoot().toPath(), "demo", List.of("a"), database, 12, 500,
-                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 30_000, 64 << 20, 256 * 1024, null, maintenance);
+                SegmentFormat.MAX_PAYLOAD_BYTES, 64 * 1024, 1_000_000, 30_000, 64 << 20, 256 * 1024, null, maintenance);
     }
 
     private java.nio.file.Path storage() throws IOException {
         return temporary.getRoot().toPath().resolve(storageId().toString());
     }
 
-    private ReliveClient client(ReliveClientConfig config) throws IOException { return ReliveClient.openExisting(config, store, objects); }
+    private ReliveClient client(ReliveClientConfig config) throws IOException { return ReliveClient.openExisting(config, store, objects, false); }
+
+    /** A reader with the production layout age that primes no segment of its own. */
+    private ReliveClient observer(ReliveClientConfig config) throws IOException {
+        return ReliveClient.openExisting(config, store, objects, true);
+    }
+
+    /** Renews the shared entry so a second query exercises the replacement layout without waiting for its expiry. */
+    private void refreshLayout() throws IOException {
+        var reader = new LayoutReader(store, shard, 12, IoExecutor.POOL, new ClientMetrics(),
+                new LayoutCache.Scope(store.location(), "demo", storageId(), "a"));
+        try { reader.fresh(); }
+        finally { reader.close(); }
+    }
 
     private Layout layout() throws IOException {
         var layout = Layout.EMPTY;
@@ -68,8 +81,9 @@ public class MaintenanceTest {
     /** Random writes, replays and deletions by several clients, so segments from different owners interleave. */
     private TreeMap<String, TreeMap<Long, String>> write(int clients, int requests, long firstTs, Random random, ReliveClientConfig config) throws IOException {
         var expected = new TreeMap<String, TreeMap<Long, String>>();
-        var opened = new ArrayList<ReliveClient>();
-        for (int c = 0; c < clients; c++) opened.add(client(config));
+        var opened = new ArrayList<SealedFixtureWriter>();
+        for (int c = 0; c < clients; c++)
+            opened.add(new SealedFixtureWriter(storage(), store, shard, config.segmentBytes()));
         long ts = firstTs;
         for (int r = 0; r < requests; r++) {
             ts++;
@@ -83,21 +97,21 @@ public class MaintenanceTest {
             }
             if (mutations.isEmpty()) continue;
             var client = opened.get(random.nextInt(clients));
-            client.write("a", new Protocol.Write(mutations));
-            if (random.nextInt(4) == 0) client.write("a", new Protocol.Write(mutations)); // CDC replay of the same event.
+            client.write(mutations);
+            if (random.nextInt(4) == 0) client.write(mutations); // CDC replay of the same event.
         }
-        opened.forEach(ReliveClient::close);
+        for (var writer : opened) writer.close();
         return expected;
     }
 
     /** Every snapshot equals the independently computed model: newest version at or below ts, tombstones hidden. */
     private void verify(ReliveClientConfig config, TreeMap<String, TreeMap<Long, String>> expected, long maxTs) throws IOException {
-        try (var reader = client(config)) {
+        try (var reader = observer(config)) {
             for (long ts : new long[]{0, 3, maxTs / 2, maxTs}) {
                 var scan = new Protocol.Scan(null, false, null, false, false, 0);
                 var found = new TreeMap<String, String>();
                 reader.stream("a", new Protocol.Read(ts, List.of(scan)), new ReliveClient.ReadSink() {
-                    @Override public void begin(long observed, int scans) {}
+                    @Override public void begin(long readTs, int scans) {}
                     @Override public void entry(int number, Protocol.Entry entry) { found.put(entry.key(), entry.ts() + ":" + entry.value()); }
                 });
                 var model = new TreeMap<String, String>();
@@ -111,7 +125,7 @@ public class MaintenanceTest {
                     var point = new ArrayList<String>();
                     reader.stream("a", new Protocol.Read(ts, List.of(new Protocol.Scan(key, true, key, true, false, 1))),
                             new ReliveClient.ReadSink() {
-                                @Override public void begin(long observed, int scans) {}
+                                @Override public void begin(long readTs, int scans) {}
                                 @Override public void entry(int number, Protocol.Entry entry) { point.add(entry.ts() + ":" + entry.value()); }
                             });
                     assertEquals("ts " + ts + " key " + key, model.containsKey(key) ? List.of(model.get(key)) : List.of(), point);
@@ -120,7 +134,7 @@ public class MaintenanceTest {
             var bounded = new TreeMap<String, String>();
             reader.stream("a", new Protocol.Read(maxTs, List.of(new Protocol.Scan(KEYS[5], true, KEYS[20], false, true, 7))),
                     new ReliveClient.ReadSink() {
-                        @Override public void begin(long observed, int scans) {}
+                        @Override public void begin(long readTs, int scans) {}
                         @Override public void entry(int number, Protocol.Entry entry) { bounded.put(entry.key(), entry.value()); }
                     });
             var model = new ArrayList<String>();
@@ -131,6 +145,7 @@ public class MaintenanceTest {
             assertEquals(model.stream().sorted().toList(), List.copyOf(bounded.keySet()));
         }
     }
+    private UUID storageId() throws IOException { return store.catalog("demo").orElseThrow().storageId(); }
 
     @Test public void flushAndLowerPreserveEverySnapshot() throws Exception {
         var settings = settings(1, 100_000, 2);
@@ -155,8 +170,6 @@ public class MaintenanceTest {
         // Level-1 objects are complete and distinct; each opened object matches its layout entry.
         for (var run : runs) assertNotNull(objects.objects.get(ReliveClient.objectName(storageId(), run.id())));
     }
-
-    private UUID storageId() throws IOException { return store.catalog("demo").orElseThrow().storageId(); }
 
     @Test public void aLoweringBatchIsBoundedByItsLevel0BytesSoLevel1IsRewrittenOncePerBatch() throws Exception {
         var settings = settings(1, 1 << 16, 1);
@@ -191,13 +204,13 @@ public class MaintenanceTest {
         verify(config, expected, 1060);
     }
 
-    private static TreeMap<String, String> scanAll(ReliveClient reader, long ts, Protocol.Consistency consistency) throws IOException {
+    private static TreeMap<String, String> scanAll(ReliveClient reader, long ts) throws IOException {
         var found = new TreeMap<String, String>();
         reader.stream("a", new Protocol.Read(ts, List.of(new Protocol.Scan(null, false, null, false, false, 0))),
                 new ReliveClient.ReadSink() {
-                    @Override public void begin(long observed, int scans) {}
+                    @Override public void begin(long readTs, int scans) {}
                     @Override public void entry(int number, Protocol.Entry entry) { found.put(entry.key(), entry.ts() + ":" + entry.value()); }
-                }, consistency);
+                });
         return found;
     }
 
@@ -210,30 +223,33 @@ public class MaintenanceTest {
         return model;
     }
 
-    /**
-     * An observed read on a layout cached before a flush and a lower reads the segments and level-0 SSTs that layout
-     * lists, which stay in place, and returns what a fresh read on the new layout returns; it never sees part of both.
-     */
-    @Test public void observedReadsOnALayoutCachedBeforeMaintenanceStillReadItsFiles() throws Exception {
+    /** An in-flight query keeps its selected files through maintenance; renewal then exposes the replacement layout. */
+    @Test public void inFlightReadsKeepTheirFilesThroughMaintenance() throws Exception {
         var settings = settings(1, 100_000, 1);
         var config = config(settings);
-        var random = new Random(11);
-        var expected = write(3, 30, 0, random, config);
+        var expected = write(3, 30, 0, new Random(11), config);
         try (var reader = client(config)) {
-            var observed = Protocol.Consistency.observed(60_000);
-            assertEquals(model(expected, 30), scanAll(reader, 30, observed));
             var before = layout();
-            // flush: sealed segments → level 0; then lower: level 0 → level 1.
-            var report = round(settings);
-            assertTrue(report.toString(), report.tasks().stream().anyMatch(task -> task.kind().equals("flush")));
-            assertTrue(report.toString(), report.tasks().stream().anyMatch(task -> task.kind().equals("lower")));
-            assertNotEquals(before.generation(), layout().generation());
-            long heads = store.heads;
-            for (long ts : new long[]{0, 10, 30}) assertEquals("ts " + ts, model(expected, ts), scanAll(reader, ts, observed));
-            assertEquals("the cached layout predates maintenance and was read without a head read", heads, store.heads);
+            var found = new TreeMap<String, String>();
+            reader.stream("a", new Protocol.Read(30, List.of(new Protocol.Scan(null, false, null, false, false, 0))),
+                    new ReliveClient.ReadSink() {
+                        @Override public void begin(long readTs, int scans) {
+                            try {
+                                var report = round(settings);
+                                assertTrue(report.toString(), report.tasks().stream().anyMatch(task -> task.kind().equals("flush")));
+                                assertTrue(report.toString(), report.tasks().stream().anyMatch(task -> task.kind().equals("lower")));
+                                assertNotEquals(before.generation(), layout().generation());
+                            } catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+                        }
+                        @Override public void entry(int number, Protocol.Entry entry) {
+                            found.put(entry.key(), entry.ts() + ":" + entry.value());
+                        }
+                    });
+            assertEquals(model(expected, 30), found);
             assertTrue(reader.stats().reads().get("accessed_sealed") > 0);
             assertEquals(0L, (long) reader.stats().reads().get("accessed_level1"));
-            for (long ts : new long[]{0, 10, 30}) assertEquals("ts " + ts, model(expected, ts), scanAll(reader, ts, Protocol.Consistency.FRESH));
+            refreshLayout();
+            for (long ts : new long[]{0, 10, 30}) assertEquals("ts " + ts, model(expected, ts), scanAll(reader, ts));
             assertTrue(reader.stats().reads().get("accessed_level1") > 0);
         }
     }
@@ -424,6 +440,8 @@ public class MaintenanceTest {
         long before = store.generation(shard);
         UUID active = UUID.randomUUID(), ready = UUID.randomUUID(), sealed = UUID.randomUUID();
         SegmentWriter.create(storage(), active).close();
+        SegmentWriter.create(storage(), ready).close();
+        SegmentWriter.create(storage(), sealed).close();
         store.beforeAppend = (target, event) -> {
             if (!(event instanceof LayoutEvent.Flush)) return;
             store.beforeAppend = null;
@@ -484,7 +502,7 @@ public class MaintenanceTest {
     private static List<String> entries(ReliveClient reader, long ts, Protocol.Scan scan) throws IOException {
         var found = new ArrayList<String>();
         reader.stream("a", new Protocol.Read(ts, List.of(scan)), new ReliveClient.ReadSink() {
-            @Override public void begin(long observed, int scans) {}
+            @Override public void begin(long readTs, int scans) {}
             @Override public void entry(int number, Protocol.Entry entry) { found.add(entry.key() + "@" + entry.ts() + "=" + entry.value()); }
         });
         return found;
@@ -579,7 +597,7 @@ public class MaintenanceTest {
             Thread.sleep(10);
         }
         var all = new Protocol.Scan(null, false, null, false, false, 0);
-        try (var reader = client(config)) {
+        try (var reader = observer(config)) {
             long before = store.generation(shard);
             hook.set(() -> {
                 // The writer seals its active segment and maintenance flushes every sealed one.
@@ -590,6 +608,7 @@ public class MaintenanceTest {
             assertTrue("a seal and a flush were published", store.generation(shard) >= before + 2);
             var first = reader.stats().reads();
             assertTrue(first.toString(), first.get("candidate_sealed") > 0 && first.get("candidate_active") == 1 && first.get("candidate_level0") == 0);
+            refreshLayout();
             assertEquals(model(expected, 13, all), entries(reader, 13, all));
             var second = reader.stats().reads();
             assertTrue(second.toString(), second.get("candidate_level0") > 0 && second.get("candidate_sealed") == first.get("candidate_sealed"));

@@ -3,14 +3,14 @@ package org.relive;
 import org.relive.MetaStore.Shard;
 
 import java.io.IOException;
-import java.util.OptionalLong;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Reads and changes one shard's layout for one client. Layouts come from a {@link LayoutCache} entry: shared by the
- * process's clients of the same metadata and index, or private to this client. A caller's fresh layout was read by a
- * strong head read that started after it asked.
+ * process's clients of the same metadata and index, or private to a maintenance reader. Queries may reuse a young
+ * layout; publication and maintenance require a new authoritative head observation.
  */
 final class LayoutReader {
     /** True to append, false when the layout already reflects the intended change; throws if it no longer applies. */
@@ -33,18 +33,24 @@ final class LayoutReader {
         this.shared = false;
     }
 
-    /** A reader of the shared layout of {@code scope}, refreshed in the background every {@code refreshNanos} if positive. */
+    /** A reader of the shared layout of {@code scope}, refreshed on the entry's schedule. */
     LayoutReader(MetaStore metadata, Shard shard, int attempts, Executor executor, ClientMetrics metrics,
-                 LayoutCache.Scope scope, long refreshNanos) {
+                 LayoutCache.Scope scope) {
         this.metadata = metadata;
         this.shard = shard;
         this.attempts = attempts;
         this.metrics = metrics;
-        this.entry = LayoutCache.acquire(scope, shard, this, metadata, executor, refreshNanos);
+        this.entry = LayoutCache.acquire(scope, shard, this, metadata, executor);
         this.shared = true;
     }
 
     LayoutCache.Entry entry() { return entry; }
+
+    LayoutCache.Snapshot cachedSnapshot() throws IOException {
+        long started = System.nanoTime();
+        try { return entry.cached(started); }
+        finally { metrics.metadataNanos.add(System.nanoTime() - started); }
+    }
 
     /** The layout at a head read that starts after this call. */
     Layout fresh() throws IOException { return freshSnapshot().layout; }
@@ -52,13 +58,6 @@ final class LayoutReader {
     LayoutCache.Snapshot freshSnapshot() throws IOException {
         long started = System.nanoTime();
         try { return entry.fresh(started); }
-        finally { metrics.metadataNanos.add(System.nanoTime() - started); }
-    }
-
-    /** A layout of at least {@code generation} whose head read began at most {@code maxAgeNanos} ago. */
-    LayoutCache.Snapshot atLeast(long generation, long maxAgeNanos) throws IOException {
-        long started = System.nanoTime();
-        try { return entry.atLeast(generation, maxAgeNanos); }
         finally { metrics.metadataNanos.add(System.nanoTime() - started); }
     }
 
@@ -81,7 +80,7 @@ final class LayoutReader {
                 throw rejected;
             }
             if (!needed) return layout.generation();
-            OptionalLong landed;
+            Optional<MetaStore.AppendResult> landed;
             long appending = System.nanoTime();
             try {
                 landed = metadata.append(shard, layout.generation(), event, guard);
@@ -90,16 +89,18 @@ final class LayoutReader {
             } catch (IOException ambiguous) {
                 // Retrying is safe: the event's marker makes a second landing impossible.
                 unknown = ambiguous;
-                landed = OptionalLong.empty();
+                landed = Optional.empty();
             }
             if (landed.isPresent()) {
                 metrics.publications.increment();
-                // Landing at the expected generation proves the head was exactly this layout's when the append ran.
-                if (shared && landed.getAsLong() == layout.generation() + 1) {
+                // Only this call's successful condition establishes the head at or after appending. A marker may
+                // describe an earlier attempt, even when its generation happens to be the expected next one.
+                var result = landed.get();
+                if (shared && result.direct()) {
                     try { entry.published(layout.apply(event), appending); }
                     catch (IllegalArgumentException invalid) { /* the next head read rebuilds it */ }
                 }
-                return landed.getAsLong();
+                return result.generation();
             }
             pause(ThreadLocalRandom.current().nextLong(1L, Math.min(100, 4 + 4L * attempt)));
         }

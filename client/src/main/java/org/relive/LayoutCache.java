@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -30,14 +31,16 @@ import java.util.concurrent.atomic.LongAdder;
  * across a metadata request.
  *
  * <p>The age of a layout is measured from the start of the head read that established it, never from when its events or
- * checkpoint arrived, nor from a later read of older metadata. A layout installed from a confirmed publication of this
- * process counts from the start of that conditional append, which proved the head's generation.
+ * checkpoint arrived. A layout installed from a directly successful publication of this process counts from the start
+ * of that conditional append, which proved the head's generation; resolving a publication through its marker does not.
  *
- * <p>A read that may begin on a cached layout takes it while it is within the read's age limit; past half that limit the
- * read also starts one refresh in the background, unless one is running, and does not wait for it. Only a read whose
- * limit the layout exceeds, or whose dependency it does not cover, waits for a refresh.
+ * <p>Queries use a layout within the index-wide age limit and request a background refresh past half that limit.
+ * Publication and maintenance explicitly require an observation that began after their request.
  */
 final class LayoutCache {
+    /** A keyed entry's maximum age and refresh period. */
+    private static final long MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(MetaStore.LAYOUT_MAX_AGE_MS);
+    private static final long REFRESH_NANOS = MAX_AGE_NANOS / 2;
     /** The metadata a client reads, by location: clients of one location and index share layouts. */
     record Scope(Object metadata, String index, UUID storage, String shard) {}
 
@@ -46,28 +49,41 @@ final class LayoutCache {
         final Layout layout;
         final long headStarted;
         final long installed;
+        private final Map<UUID, Long> absent;
         final AtomicInteger readers = new AtomicInteger();
 
-        Snapshot(Layout layout, long headStarted) {
+        Snapshot(Layout layout, long headStarted, Map<UUID, Long> absent) {
             this.layout = layout;
             this.headStarted = headStarted;
             this.installed = System.nanoTime();
+            this.absent = Map.copyOf(absent);
         }
 
         long generation() { return layout.generation(); }
         long ageNanos(long now) { return now - headStarted; }
+
+        /** Last installed observation without this segment, or empty when its registration has no local bound. */
+        OptionalLong absentAt(UUID segment) {
+            var known = absent.get(segment);
+            return known == null ? OptionalLong.empty() : OptionalLong.of(known);
+        }
+
+        /** Whether this segment's registration is still inside the guaranteed activation-free interval. */
+        boolean recentlyAbsent(UUID segment, long now) {
+            var known = absentAt(segment);
+            return known.isPresent() && now - known.getAsLong() < MAX_AGE_NANOS;
+        }
     }
 
     /** Counters of one entry; see {@link #stats}. */
     static final class Counters {
-        final LongAdder cachedHits = new LongAdder(), dependencyHits = new LongAdder(), freshWaits = new LongAdder(),
-                coalescedWaits = new LongAdder(), periodicRefreshes = new LongAdder(), expiredRefreshes = new LongAdder(),
-                coldStarts = new LongAdder(), catchUps = new LongAdder(), refreshes = new LongAdder(),
+        final LongAdder freshWaits = new LongAdder(), coalescedWaits = new LongAdder(), periodicRefreshes = new LongAdder(),
+                coldStarts = new LongAdder(), refreshes = new LongAdder(),
                 refreshFailures = new LongAdder(), headReads = new LongAdder(), eventReads = new LongAdder(),
                 events = new LongAdder(), eventBytes = new LongAdder(), checkpointLoads = new LongAdder(),
                 checkpointLines = new LongAdder(), checkpointBytes = new LongAdder(), gapRecoveries = new LongAdder(),
-                staleDiscarded = new LongAdder(), published = new LongAdder(),
-                backgroundRefreshes = new LongAdder(), backgroundFailures = new LongAdder();
+                staleDiscarded = new LongAdder(), published = new LongAdder(), cachedHits = new LongAdder(),
+                expiredRefreshes = new LongAdder(), backgroundRefreshes = new LongAdder(), backgroundFailures = new LongAdder();
         final Latency refresh = new Latency(), wait = new Latency();
     }
 
@@ -91,14 +107,6 @@ final class LayoutCache {
         budget = configured ? Math.max(budget, bytes) : bytes;
         configured = true;
     }
-
-    /** Test access: replaces the budget. */
-    static synchronized void resetBudget(long bytes) {
-        budget = bytes;
-        configured = false;
-    }
-
-    static long budget() { return budget; }
 
     /** Totals of the shared layouts: budget, installed bytes, entries and how often the budget dropped a layout. */
     static Map<String, Object> totals() {
@@ -128,17 +136,17 @@ final class LayoutCache {
      * The shared entry of a scope. Each user registers under its own {@code user} token with the metadata store it reads
      * through, and releases that token when it closes; clients may share one store.
      */
-    static Entry acquire(Scope scope, Shard shard, Object user, MetaStore metadata, Executor executor, long refreshNanos) {
+    static Entry acquire(Scope scope, Shard shard, Object user, MetaStore metadata, Executor executor) {
         while (true) {
-            var entry = ENTRIES.computeIfAbsent(scope, key -> new Entry(key, shard, executor, refreshNanos));
+            var entry = ENTRIES.computeIfAbsent(scope, key -> new Entry(key, shard, executor));
             if (entry.register(user, metadata)) return entry;
             ENTRIES.remove(scope, entry);
         }
     }
 
-    /** An entry of one client only, as before layouts were shared: it is not found by other clients. */
+    /** An entry private to one maintenance reader: it is not found by clients. */
     static Entry unshared(Shard shard, Object user, MetaStore metadata, Executor executor) {
-        var entry = new Entry(new Scope(null, shard.index(), null, shard.id()), shard, executor, 0);
+        var entry = new Entry(new Scope(null, shard.index(), null, shard.id()), shard, executor);
         entry.register(user, metadata);
         return entry;
     }
@@ -155,7 +163,6 @@ final class LayoutCache {
         final Shard shard;
         final Counters counters = new Counters();
         private final Executor executor;
-        private final long refreshNanos;
         /** Each registered user's metadata store. */
         private final Map<Object, MetaStore> stores = new ConcurrentHashMap<>();
         /** Snapshots that running queries still hold; the current one included. */
@@ -174,17 +181,16 @@ final class LayoutCache {
         private long failingSince = -1, longestFailure;
         private String lastFailure;
 
-        private Entry(Scope scope, Shard shard, Executor executor, long refreshNanos) {
+        private Entry(Scope scope, Shard shard, Executor executor) {
             this.scope = scope;
             this.shard = shard;
             this.executor = executor;
-            this.refreshNanos = refreshNanos;
         }
 
         private synchronized boolean register(Object user, MetaStore metadata) {
             if (closed) return false;
             stores.put(user, metadata);
-            if (refreshNanos > 0 && periodic == null) schedule();
+            if (scope.metadata() != null && periodic == null) schedule();
             return true;
         }
 
@@ -202,21 +208,48 @@ final class LayoutCache {
 
         /** Next periodic refresh after the period with ±20% jitter, so instances do not refresh in step. */
         private void schedule() {
-            long jitter = refreshNanos / 5;
-            long delay = refreshNanos - jitter + ThreadLocalRandom.current().nextLong(2 * jitter + 1);
+            long jitter = REFRESH_NANOS / 5;
+            long delay = REFRESH_NANOS - jitter + ThreadLocalRandom.current().nextLong(2 * jitter + 1);
             periodic = TIMER.schedule(() -> {
-                var snapshot = current;
-                // A refresh that a query started recently already did the work.
-                if (snapshot == null || snapshot.ageNanos(System.nanoTime()) >= refreshNanos / 2) {
-                    counters.periodicRefreshes.increment();
-                    refresh().whenComplete((ignored, failure) -> reschedule());
-                } else reschedule();
+                counters.periodicRefreshes.increment();
+                renew();
+                reschedule();
             }, delay, TimeUnit.NANOSECONDS);
         }
 
         private synchronized void reschedule() { if (!closed) schedule(); }
 
         Snapshot current() { return current; }
+
+        /** A layout no older than the index-wide limit when this query takes it. */
+        Snapshot cached(long now) throws IOException {
+            lastUsed = now;
+            var snapshot = current;
+            if (snapshot != null && snapshot.ageNanos(now) <= MAX_AGE_NANOS) {
+                counters.cachedHits.increment();
+                if (snapshot.ageNanos(now) > REFRESH_NANOS) renew();
+                return snapshot;
+            }
+            if (snapshot == null) counters.coldStarts.increment();
+            else counters.expiredRefreshes.increment();
+            var refreshed = await(now);
+            if (refreshed.ageNanos(System.nanoTime()) > MAX_AGE_NANOS)
+                throw new IOException("Layout refresh exceeded the maximum age for " + shard);
+            return refreshed;
+        }
+
+        /** Requests one background read without joining or queueing behind an existing refresh. */
+        private void renew() {
+            CompletableFuture<Snapshot> future;
+            synchronized (this) {
+                if (running != null || closed) return;
+                counters.backgroundRefreshes.increment();
+                future = refresh();
+            }
+            future.whenComplete((ignored, failure) -> {
+                if (failure != null) counters.backgroundFailures.increment();
+            });
+        }
 
         /** A layout whose head read began at or after {@code since}. */
         Snapshot fresh(long since) throws IOException {
@@ -226,32 +259,9 @@ final class LayoutCache {
                 counters.coalescedWaits.increment();
                 return snapshot;
             }
+            if (snapshot == null) counters.coldStarts.increment();
             counters.freshWaits.increment();
             return await(since);
-        }
-
-        /**
-         * A layout of at least generation {@code required}, no older than {@code maxAgeNanos}. The cached layout is used
-         * when it qualifies, and renewed in the background once it is older than half the limit; otherwise one refresh,
-         * started after this call, decides.
-         */
-        Snapshot atLeast(long required, long maxAgeNanos) throws IOException {
-            long now = System.nanoTime();
-            lastUsed = now;
-            var snapshot = current;
-            if (snapshot != null && snapshot.generation() >= required && snapshot.ageNanos(now) <= maxAgeNanos) {
-                (required > 0 ? counters.dependencyHits : counters.cachedHits).increment();
-                if (snapshot.ageNanos(now) > maxAgeNanos / 2) renew();
-                return snapshot;
-            }
-            if (snapshot == null) counters.coldStarts.increment();
-            else if (snapshot.generation() < required) counters.catchUps.increment();
-            else counters.expiredRefreshes.increment();
-            var refreshed = await(now);
-            if (refreshed.generation() < required)
-                throw new IOException("Shard " + shard + " has no layout of generation " + required + " after a head read at "
-                        + refreshed.generation() + "; the dependency names another index or shard");
-            return refreshed;
         }
 
         private Snapshot await(long since) throws IOException {
@@ -264,17 +274,6 @@ final class LayoutCache {
             } finally {
                 counters.wait.record(System.nanoTime() - started);
             }
-        }
-
-        /** Starts a refresh that no read waits for, unless one is running; its failure fails no read. */
-        private void renew() {
-            CompletableFuture<Snapshot> started;
-            synchronized (this) {
-                if (running != null || closed) return;
-                counters.backgroundRefreshes.increment();
-                started = refresh();
-            }
-            started.whenComplete((ignored, failure) -> { if (failure != null) counters.backgroundFailures.increment(); });
         }
 
         /** A refresh that starts after {@code since}: the running one if it did, else the queued one. */
@@ -349,8 +348,8 @@ final class LayoutCache {
                     counters.staleDiscarded.increment();
                     throw new IOException("Shard layout moved backwards: " + shard);
                 }
-                layout = advance(metadata, layout, head);
-                var installed = install(layout, started);
+                var advanced = advance(metadata, layout, head);
+                var installed = install(advanced.layout(), started, base != null && !advanced.checkpoint());
                 enforce(this);
                 return installed;
             } catch (IOException | RuntimeException failure) {
@@ -365,11 +364,13 @@ final class LayoutCache {
          * The layout at the head's generation: the events after {@code layout}, or the head's checkpoint and the events
          * after it when the checkpoint is newer or the events after {@code layout} are no longer contiguous.
          */
-        private Layout advance(MetaStore metadata, Layout layout, MetaStore.ShardHead head) throws IOException {
+        private record Advanced(Layout layout, boolean checkpoint) {}
+
+        private Advanced advance(MetaStore metadata, Layout layout, MetaStore.ShardHead head) throws IOException {
             try {
                 if (layout.generation() < head.checkpoint() && head.generation() - layout.generation() > 2L * (head.generation() - head.checkpoint()) + 64)
                     return checkpoint(metadata, head);
-                return replay(metadata, layout, head.generation());
+                return new Advanced(replay(metadata, layout, head.generation()), false);
             } catch (EventGap gap) {
                 if (head.checkpoint() <= layout.generation()) throw new IOException("Layout events missing after the latest checkpoint for " + shard, gap);
                 counters.gapRecoveries.increment();
@@ -377,14 +378,14 @@ final class LayoutCache {
             }
         }
 
-        private Layout checkpoint(MetaStore metadata, MetaStore.ShardHead head) throws IOException {
+        private Advanced checkpoint(MetaStore metadata, MetaStore.ShardHead head) throws IOException {
             counters.checkpointLoads.increment();
             var layout = metadata.checkpoint(head);
             long bytes = 0, lines = 0;
             for (var line : layout.lines()) { bytes += line.length() + 1; lines++; }
             counters.checkpointLines.add(lines);
             counters.checkpointBytes.add(bytes);
-            return replay(metadata, layout, head.generation());
+            return new Advanced(replay(metadata, layout, head.generation()), true);
         }
 
         private Layout replay(MetaStore metadata, Layout layout, long through) throws IOException {
@@ -414,23 +415,39 @@ final class LayoutCache {
          * {@code headStarted}; an older layout leaves the entry unchanged. Returns the entry's layout afterwards.
          */
         synchronized Snapshot install(Layout layout, long headStarted) {
+            return install(layout, headStarted, true);
+        }
+
+        private synchronized Snapshot install(Layout layout, long headStarted, boolean incremental) {
             var installed = current;
             if (installed != null) {
                 if (layout.generation() < installed.generation()) {
                     counters.staleDiscarded.increment();
-                    // The installed layout is newer and was established no earlier than this head read began.
-                    return installed.headStarted >= headStarted ? installed : (current = new Snapshot(installed.layout, headStarted));
+                    // This authoritative observation covers all events before headStarted. The installed layout
+                    // contains that complete prefix and more, so the observation also bounds its age.
+                    return installed.headStarted >= headStarted ? installed
+                            : (current = new Snapshot(installed.layout, headStarted, installed.absent));
                 }
                 if (layout.generation() == installed.generation() && installed.headStarted >= headStarted) return installed;
-                // Same generation: keep the layout object, and with it its file index, and only renew its time.
-                if (layout.generation() == installed.generation()) layout = installed.layout;
+                // Same generation: keep the layout, its file index and its absence evidence; only renew its time.
+                if (layout.generation() == installed.generation())
+                    return current = new Snapshot(installed.layout, headStarted, installed.absent);
+            }
+            var absent = new java.util.HashMap<UUID, Long>();
+            if (installed != null) {
+                for (var segment : layout.segments()) {
+                    var known = installed.absent.get(segment.id());
+                    if (known != null) absent.put(segment.id(), known);
+                    else if (incremental && installed.layout.segment(segment.id()) == null)
+                        absent.put(segment.id(), installed.headStarted);
+                }
             }
             if (scope.metadata() != null && !closed) {
                 long estimate = estimate(layout);
                 INSTALLED.addAndGet(estimate - counted);
                 counted = estimate;
             }
-            return current = new Snapshot(layout, headStarted);
+            return current = new Snapshot(layout, headStarted, absent);
         }
 
         /** A layout this process built by appending its event at {@code layout.generation()}. */
@@ -490,16 +507,14 @@ final class LayoutCache {
             out.put("held_older_layouts", older);
             out.put("held_older_layout_bytes_estimate", heldBytes);
             out.put("oldest_held_layout_ms", oldest / 1e6);
-            out.put("cached_hits", c.cachedHits.sum());
-            out.put("dependency_hits", c.dependencyHits.sum());
             out.put("fresh_waits", c.freshWaits.sum());
-            out.put("coalesced_waits", c.coalescedWaits.sum());
-            out.put("periodic_refreshes", c.periodicRefreshes.sum());
+            out.put("cached_hits", c.cachedHits.sum());
             out.put("expired_refreshes", c.expiredRefreshes.sum());
             out.put("background_refreshes", c.backgroundRefreshes.sum());
             out.put("background_failures", c.backgroundFailures.sum());
+            out.put("coalesced_waits", c.coalescedWaits.sum());
+            out.put("periodic_refreshes", c.periodicRefreshes.sum());
             out.put("cold_starts", c.coldStarts.sum());
-            out.put("catch_ups", c.catchUps.sum());
             out.put("refreshes", c.refreshes.sum());
             out.put("refresh_failures", c.refreshFailures.sum());
             out.put("head_reads", c.headReads.sum());

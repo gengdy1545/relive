@@ -9,10 +9,13 @@ import java.util.Collection;
 import java.util.List;
 import java.util.zip.CRC32C;
 
-/** Segment layout: a magic header, then one record per write request; see docs/format.md. */
+/** Segment layout: a magic header, then records of whole write requests; see docs/format.md. */
 final class SegmentFormat {
     static final byte[] MAGIC = "RELVSEG\n".getBytes(StandardCharsets.US_ASCII);
     static final int HEADER_BYTES = 8, MAX_PAYLOAD_BYTES = 8 << 20, OVERHEAD = 8, MAX_ROWS = 10_000;
+
+    /** Largest complete segment the maintenance reader can materialize. */
+    static final long MAX_SEGMENT_BYTES = Integer.MAX_VALUE / 2;
 
     /** A record either passes every check, may still be arriving, or fails a check. */
     enum Status { COMPLETE, INCOMPLETE, INVALID }

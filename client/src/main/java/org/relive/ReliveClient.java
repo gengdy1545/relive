@@ -26,7 +26,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /**
  * Embedded versioned index client. Writes append to this client's own segment per shard; reads combine
- * every segment and SST of a layout that was read after the query began.
+ * the growing segments and SSTs of a complete, bounded-age layout. Every query sees prior acknowledged writes.
  */
 public final class ReliveClient implements AutoCloseable {
     /** Receives one read's entries in scan order. */
@@ -55,6 +55,7 @@ public final class ReliveClient implements AutoCloseable {
     /** This host's boot and the device of the mount superblock holding the index's files; null when unknown. */
     private final String mount;
     private final ObjectStore objects;
+    private final boolean readOnly;
     private final ReadCache cache;
     private final ExecutorService background = java.util.concurrent.Executors.newCachedThreadPool(work -> {
         var thread = new Thread(work, "relive-rotation");
@@ -70,9 +71,9 @@ public final class ReliveClient implements AutoCloseable {
      * Cumulative counters of this client. {@code timings} maps a step to a histogram of count, failed, bytes,
      * microseconds and 32 power-of-two microsecond buckets: encode, writer_wait (from asking for the writer until the
      * write of the record holding the request began), append_write and append_fsync (per record, which may hold several
-     * requests), rotation (spare wait and publication of a rotation), spare_wait, and prepare
+     * requests), rotation (spare wait and publication of a rotation), spare_wait, activation_wait, initial_activation_wait, and prepare
      * with its parts prepare_create and prepare_register. {@code reads} counts, summed over scans, the files of each
-     * kind ({@code active}, {@code sealed}, {@code level0}, {@code level1}) in a query's layout ({@code layout_*}) and
+     * kind ({@code active}, {@code ready}, {@code sealed}, {@code level0}, {@code level1}) in a query's layout ({@code layout_*}) and
      * those its descriptors leave as candidates ({@code candidate_*}); SSTs excluded by a point scan's Bloom filter
      * ({@code bloom_negative_*}) and SSTs whose blocks a scan searches ({@code searched_*}); and opens, read requests
      * and bytes read of segment files, level-0 SST files and level-1 objects. A file read through the process cache
@@ -80,7 +81,7 @@ public final class ReliveClient implements AutoCloseable {
      */
     public record Stats(long databaseRequests, long publications, long publicationRetries, long queries,
                         long writes, long writtenRows, long appendedBytes, long preparedSegments, long preparationFailures,
-                        long rotations, long rotationFailures, long spareWaitsInFlight, long spareWaitsAfterFailure,
+                        long rotations, long rotationFailures, long spareWaitsInFlight, long spareWaitsAfterFailure, long activationWaitingWrites,
                         long sealedSegments, long sealFailures, long metadataNanos, long segmentReadNanos,
                         long queryNanos, long runOpens, Map<String, Long> reads, Map<String, long[]> timings,
                         Map<String, long[]> fineTimings) {}
@@ -89,14 +90,14 @@ public final class ReliveClient implements AutoCloseable {
      * {@code fineTimings} holds every histogram of {@code timings} and the write and query stages in the fine layout
      * (count, nanoseconds, maximum, then buckets; see {@code Latency}): append_normal, append_rotating and
      * append_behind_rotation split a write's time under its writer's lock by whether it rotated, waited behind a
-     * rotation, or neither; query_layout, query_select, query_active, query_sealed, query_sst, query_merge and
+     * rotation, or neither; query_layout, query_select, query_growing, query_sealed, query_sst, query_merge and
      * query_total are the stages of a read. Stages overlap where they run concurrently, so they do not add up.
      */
     public Stats stats() {
         var m = metrics;
         return new Stats(metadata.requestCount(), m.publications.sum(), m.publicationRetries.sum(), m.queries.sum(),
                 m.writes.sum(), m.writtenRows.sum(), m.appendedBytes.sum(), m.prepared.sum(), m.preparationFailures.sum(),
-                m.rotations.sum(), m.rotationFailures.sum(), m.spareWaitsInFlight.sum(), m.spareWaitsAfterFailure.sum(),
+                m.rotations.sum(), m.rotationFailures.sum(), m.spareWaitsInFlight.sum(), m.spareWaitsAfterFailure.sum(), m.activationWaitingWrites.sum(),
                 m.sealed.sum(), m.sealFailures.sum(), m.metadataNanos.sum(), m.segmentNanos.sum(), m.queryNanos.sum(),
                 m.runOpens.sum(), m.reads(), m.timings(), m.fineTimings());
     }
@@ -187,12 +188,39 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata) throws IOException {
-        ObjectStore objects = null;
+        return openExisting(config, metadata, false);
+    }
+
+    /** Connects configured object storage, transferring both storage connections to the client. */
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, boolean readOnly) throws IOException {
+        ObjectStore objects;
+        try {
+            objects = config.objectStore() == null ? null : S3ObjectStore.connect(config.objectStore());
+        } catch (IOException | RuntimeException error) {
+            metadata.close();
+            throw error;
+        }
+        return openExisting(config, metadata, objects, readOnly);
+    }
+
+    /**
+     * Opens a client that never writes: it prepares no segment and holds no writer, while reads use the same shared
+     * layout cache and growing tails as any other client.
+     */
+    public static ReliveClient openReader(ReliveClientConfig config) throws IOException {
+        validateRoot(config);
+        return openExisting(config, DynamoMetaStore.connect(config.metastore()), true);
+    }
+
+    /** Opens the catalog using owned storage connections; closes them if opening fails. */
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly)
+            throws IOException {
         try {
             var catalog = metadata.catalog(config.index()).orElseThrow(() ->
                     new IOException("Missing index catalog: " + config.index()));
-            if (config.objectStore() != null) objects = S3ObjectStore.connect(config.objectStore());
-            return new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects);
+            var client = new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects, readOnly);
+            if (!readOnly) client.primeWriters();
+            return client;
         } catch (IOException | RuntimeException error) {
             if (objects != null) objects.close();
             metadata.close();
@@ -200,30 +228,34 @@ public final class ReliveClient implements AutoCloseable {
         }
     }
 
-    /** Test access to the L1 storage; production clients use the configured one. */
-    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects) throws IOException {
-        try {
-            var catalog = metadata.catalog(config.index()).orElseThrow(() ->
-                    new IOException("Missing index catalog: " + config.index()));
-            return new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects);
-        } catch (IOException | RuntimeException error) {
-            metadata.close();
-            throw error;
-        }
-    }
-
-    private ReliveClient(ReliveClientConfig config, MetaStore metadata, Path directory, UUID storageId, ObjectStore objects) {
+    private ReliveClient(ReliveClientConfig config, MetaStore metadata, Path directory, UUID storageId, ObjectStore objects,
+                         boolean readOnly) {
         this.config = config;
         this.metadata = metadata;
         this.directory = directory;
         this.storageId = storageId;
         this.layoutLocation = metadata.location();
         this.objects = objects;
+        this.readOnly = readOnly;
         this.mount = mount(directory);
         // Readers on this host compare the suffix with their own to find writers that share their page cache.
         this.owner = "client-" + UUID.randomUUID() + (mount == null ? "" : "@" + mount);
         this.cache = ReadCache.shared(config.readCacheBytes());
-        if (config.reads().shared()) LayoutCache.limit(config.reads().layoutCacheBytes());
+        LayoutCache.limit(config.reads().layoutCacheBytes());
+    }
+
+    /**
+     * Prepares one segment per shard before the first append, so that its confirmation wait elapses while the caller
+     * readies itself. A failed preparation is not fatal: the first append retries it.
+     */
+    private void primeWriters() {
+        for (var id : config.shards()) {
+            try {
+                writer(shard(id)).prime();
+            } catch (RuntimeException unavailable) {
+                // Only an executor that is already shut down; the first append prepares the segment itself.
+            }
+        }
     }
 
     /**
@@ -284,6 +316,7 @@ public final class ReliveClient implements AutoCloseable {
      * because a version holds one value.
      */
     public Protocol.Ack write(String shardId, Protocol.Write request) throws IOException {
+        if (readOnly) throw new IOException("Index client is read-only");
         Shard shard = shard(shardId);
         Objects.requireNonNull(request, "Missing write");
         // Encoding uses only this request's memory and runs before the writer's queue.
@@ -300,11 +333,10 @@ public final class ReliveClient implements AutoCloseable {
         long maxTs = rows.values().stream().mapToLong(SortedRun.Row::ts).max().orElseThrow();
         metrics.encode.record(System.nanoTime() - started);
         // Rows are in key order, so the request's key bounds cost nothing; the writer extends its segment's by them.
-        long activation = writer(shard).append(encoded, minTs, maxTs, rows.firstKey().key(), rows.lastKey().key());
+        writer(shard).append(encoded, minTs, maxTs, rows.firstKey().key(), rows.lastKey().key());
         metrics.writes.increment();
         metrics.writtenRows.add(request.rows().size());
-        return new Protocol.Ack(request.rows().size(),
-                new Protocol.Dependency(storageId.toString(), shard.index(), shard.id(), activation));
+        return new Protocol.Ack(request.rows().size());
     }
 
     private ShardWriter writer(Shard shard) {
@@ -313,43 +345,29 @@ public final class ReliveClient implements AutoCloseable {
         var layout = layouts(shard);
         var registration = config.reads().adaptive() ? new SegmentWriter.Registration(storageId, shard.index(), shard.id(), owner) : null;
         return writers.computeIfAbsent(shard, ignored -> new ShardWriter(directory, layout, owner, registration,
-                config.segmentBytes(), config.maxRecordBytes(), config.prepareTimeoutMillis(), IoExecutor.PREPARATION, background,
-                metrics));
+                config.segmentBytes(), config.segmentRows(), config.maxRecordBytes(), config.prepareTimeoutMillis(),
+                IoExecutor.PREPARATION, background, metrics));
     }
 
     private LayoutReader layouts(Shard shard) {
-        return layouts.computeIfAbsent(shard, ignored -> config.reads().shared()
-                ? new LayoutReader(metadata, shard, config.publicationAttempts(), IO, metrics, new LayoutCache.Scope(layoutLocation,
-                        shard.index(), storageId, shard.id()), java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().layoutRefreshMillis()))
-                : new LayoutReader(metadata, shard, config.publicationAttempts(), IO, metrics));
+        return layouts.computeIfAbsent(shard, ignored -> new LayoutReader(metadata, shard, config.publicationAttempts(), IO,
+                metrics, new LayoutCache.Scope(layoutLocation, shard.index(), storageId, shard.id())));
     }
 
-    /** Reads the segments and SSTs, of a layout whose head read began after this call, that may hold the scans' rows. */
+    /** Reads a complete layout no older than the index limit, then samples every growing candidate after this call. */
     public void stream(String shardId, Protocol.Read request, ReadSink sink) throws IOException {
-        stream(shardId, request, sink, Protocol.Consistency.FRESH);
-    }
-
-    /**
-     * Reads with the given consistency. A fresh or {@code after} read sees every write it depends on; an observed read
-     * may not. A client configured with {@code layout_cache: client} takes a fresh layout for every read: its
-     * {@code after} reads still check their dependency, and its observed reads read fresh layouts with observed tails.
-     */
-    public void stream(String shardId, Protocol.Read request, ReadSink sink, Protocol.Consistency consistency) throws IOException {
         Objects.requireNonNull(request, "Missing read");
         Objects.requireNonNull(sink, "Missing read sink");
-        Objects.requireNonNull(consistency, "Missing read consistency");
         Shard shard = shard(shardId);
         long started = System.nanoTime();
         metrics.queries.increment();
-        metrics.consistency(consistency.kind()).increment();
         var reader = layouts(shard);
-        var snapshot = layout(reader, shard, consistency);
+        var snapshot = reader.cachedSnapshot();
         long laidOut = System.nanoTime();
         metrics.queryLayout.record(laidOut - started);
         metrics.queryLayoutAge.record(Math.max(0, laidOut - snapshot.headStarted));
-        var mode = consistency.kind().equals("observed") ? SegmentView.Mode.OBSERVED : SegmentView.Mode.FRESH;
         reader.entry().hold(snapshot);
-        try (var sources = new Sources(snapshot, request, mode, started)) {
+        try (var sources = new Sources(snapshot, request, started)) {
             metrics.querySelect.record(System.nanoTime() - laidOut);
             sources.load();
             if (request.scans().stream().allMatch(Protocol.Scan::point)) points(request, sources, sink);
@@ -361,34 +379,6 @@ public final class ReliveClient implements AutoCloseable {
             metrics.queryNanos.add(elapsed);
             metrics.queryTotal.record(elapsed);
         }
-    }
-
-    /**
-     * Checks a dependency without reading data, for a caller that answers a read some other way: one of another storage,
-     * index or shard throws {@link IllegalArgumentException}; one of a generation the shard never reached fails as an
-     * {@code after} read would. A cached layout that covers it costs no metadata request.
-     */
-    public void check(String shardId, Protocol.Dependency dependency) throws IOException {
-        Objects.requireNonNull(dependency, "Missing read dependency");
-        Shard shard = shard(shardId);
-        layout(layouts(shard), shard, Protocol.Consistency.after(dependency));
-    }
-
-    private LayoutCache.Snapshot layout(LayoutReader reader, Shard shard, Protocol.Consistency consistency) throws IOException {
-        var dependency = consistency.dependency();
-        if (dependency != null && (!dependency.storage().equals(storageId.toString()) || !dependency.index().equals(shard.index())
-                || !dependency.shard().equals(shard.id())))
-            throw new IllegalArgumentException("A read dependency names another index or shard than " + shard);
-        if (consistency.kind().equals("fresh")) return reader.freshSnapshot();
-        long required = dependency == null ? 0 : dependency.generation();
-        if (!config.reads().shared()) {
-            // An age limit of zero admits only a layout whose head read starts after this call.
-            if (dependency == null) metrics.observedFreshLayouts.increment();
-            return reader.atLeast(required, 0);
-        }
-        long maxAge = TimeUnit.MILLISECONDS.toNanos(config.reads().layoutMaxAgeMillis());
-        if (dependency == null) maxAge = Math.min(maxAge, TimeUnit.MILLISECONDS.toNanos(consistency.maxStalenessMillis()));
-        return reader.atLeast(required, maxAge);
     }
 
     private void ranges(Protocol.Read request, Sources sources, ReadSink sink) throws IOException {
@@ -442,7 +432,6 @@ public final class ReliveClient implements AutoCloseable {
      */
     private final class Sources implements AutoCloseable {
         private final Protocol.Read request;
-        private final SegmentView.Mode mode;
         private final long deadline;
         /** Per scan: the segments, and the level-0 and level-1 SSTs in key order, that may hold its rows. */
         private final List<List<Layout.Segment>> segments = new ArrayList<>();
@@ -453,25 +442,46 @@ public final class ReliveClient implements AutoCloseable {
         private final List<ReadCache.Pin<?>> pins = new ArrayList<>();
         private final Map<UUID, SortedRun> runs = new ConcurrentHashMap<>();
 
-        Sources(LayoutCache.Snapshot snapshot, Protocol.Read request, SegmentView.Mode mode, long started) {
+        Sources(LayoutCache.Snapshot snapshot, Protocol.Read request, long started) {
             this.request = request;
-            this.mode = mode;
             this.deadline = started + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().queryMaxMillis());
             var files = snapshot.layout.files();
             long ts = request.ts();
+            var growing = new ArrayList<Layout.Segment>();
+            int active = 0, ready = 0, keptReady = 0;
+            long now = System.nanoTime();
+            for (var segment : files.growing()) {
+                if (segment.active()) {
+                    active++;
+                } else {
+                    ready++;
+                    if (snapshot.headStarted >= started) {
+                        metrics.readySkippedFreshLayout.increment();
+                        continue;
+                    }
+                    if (snapshot.recentlyAbsent(segment.id(), now)) {
+                        metrics.readySkippedAbsence.increment();
+                        continue;
+                    }
+                    keptReady++;
+                }
+                growing.add(segment);
+            }
             for (var scan : request.scans()) {
-                var candidates = new ArrayList<>(files.active());
+                var candidates = new ArrayList<>(growing);
                 candidates.addAll(files.sealed(scan, ts));
                 segments.add(candidates);
                 level0.add(files.level0(scan, ts));
                 level1.add(files.level1(scan, ts));
                 metrics.scans.increment();
-                metrics.layoutFiles[ClientMetrics.ACTIVE].add(files.active().size());
+                metrics.layoutFiles[ClientMetrics.ACTIVE].add(active);
+                metrics.layoutFiles[ClientMetrics.READY].add(ready);
                 metrics.layoutFiles[ClientMetrics.SEALED].add(files.sealedFiles());
                 metrics.layoutFiles[ClientMetrics.LEVEL0].add(files.level0Files());
                 metrics.layoutFiles[ClientMetrics.LEVEL1].add(files.level1Files());
-                metrics.candidates[ClientMetrics.ACTIVE].add(files.active().size());
-                metrics.candidates[ClientMetrics.SEALED].add(candidates.size() - files.active().size());
+                metrics.candidates[ClientMetrics.ACTIVE].add(active);
+                metrics.candidates[ClientMetrics.READY].add(keptReady);
+                metrics.candidates[ClientMetrics.SEALED].add(candidates.size() - growing.size());
                 metrics.candidates[ClientMetrics.LEVEL0].add(level0.get(level0.size() - 1).size());
                 metrics.candidates[ClientMetrics.LEVEL1].add(level1.get(level1.size() - 1).size());
             }
@@ -489,21 +499,21 @@ public final class ReliveClient implements AutoCloseable {
         }
 
         /**
-         * Loads every segment that some scan may need and no other, and fixes each one's bound: an active segment's
+         * Loads every segment that some scan may need and no other, and fixes each one's bound: a growing segment's
          * readable end found after this call began, a sealed segment's final length.
          */
         void load() throws IOException {
             long started = System.nanoTime();
             var needed = new LinkedHashMap<UUID, Layout.Segment>();
             for (var scanned : segments) for (var segment : scanned) needed.putIfAbsent(segment.id(), segment);
-            var active = new ArrayList<CompletableFuture<Void>>();
+            var growing = new ArrayList<CompletableFuture<Void>>();
             var sealed = new ArrayList<CompletableFuture<Void>>();
             for (var segment : needed.values()) {
                 var view = pinSegment(segment);
                 views.put(segment.id(), view);
-                if (segment.active()) {
-                    metrics.accessed[ClientMetrics.ACTIVE].increment();
-                    active.add(view.refresh(mode).thenAccept(bound -> bounds.put(segment.id(), bound)));
+                if (segment.ready() || segment.active()) {
+                    metrics.accessed[segment.ready() ? ClientMetrics.READY : ClientMetrics.ACTIVE].increment();
+                    growing.add(view.refresh().thenAccept(bound -> bounds.put(segment.id(), bound)));
                 } else {
                     metrics.accessed[ClientMetrics.SEALED].increment();
                     bounds.put(segment.id(), segment.length());
@@ -516,8 +526,8 @@ public final class ReliveClient implements AutoCloseable {
             IOException failure = null;
             try {
                 // Wait for every load, so no background read outlives this query's pins.
-                failure = join(active, failure);
-                metrics.queryActive.record(System.nanoTime() - started);
+                failure = join(growing, failure);
+                metrics.queryGrowing.record(System.nanoTime() - started);
                 failure = join(sealed, failure);
                 metrics.querySealed.record(System.nanoTime() - started);
             } finally {

@@ -410,7 +410,7 @@ public final class Maintenance {
     private static List<SortedRun.Row> read(Path directory, Layout.Segment segment, Phases phases) throws IOException {
         if (segment.empty()) return List.of();
         var path = SegmentWriter.path(directory, segment.id());
-        if (segment.length() > Integer.MAX_VALUE / 2) throw new IOException("Segment exceeds the maintenance memory limit: " + path);
+        if (segment.length() > SegmentFormat.MAX_SEGMENT_BYTES) throw new IOException("Segment exceeds the maintenance memory limit: " + path);
         long started = System.nanoTime(), opened, read;
         byte[] bytes;
         try (var reader = new DirectReader(path, new CfsIo())) {
