@@ -100,6 +100,30 @@ Readers check file statistics as files are opened or decoded; flush checks every
 
 Clients share a byte-bounded cache of open files, decoded segment prefixes and SST blocks. Idle sealed segments and SSTs are evicted before growing segments. Query pins can exceed the budget; process statistics report the excess. Evicted segments are decoded again from their headers.
 
+### Growing segment point index
+
+Each fresh view initially retains validated records in their binary encoding. A hash table
+checks duplicate versions across records. Blocks of 1,024 distinct versions track timestamp
+bounds, record starts and a Bloom filter over keys. The filter only excludes blocks in the
+already validated prefix. Each lookup checks the exact key, version and the query's prefix
+bound before constructing the winning row. A record can span blocks with one shared bound.
+The index is process-local and disposable. The wire format, force boundary and required
+tail reads are unchanged.
+
+At a normal seal the point index verifies the exact timestamp extrema and any declared
+key bounds directly against the validated binary rows. Each declared endpoint must occur
+and all keys must be inside the bounds. Validation runs once per successful seal load.
+The first range cursor or a shorter seal that excludes previously read records promotes
+that view to the ordered index. Future appends use the ordered representation
+until eviction. Promotion temporarily retains both
+representations. Cache weights are estimates, separate from live heap and RSS.
+
+In process segment statistics, `decoded_rows` counts validated wire rows including retries
+after eviction. `materialized_rows` counts construction of complete rows in the view,
+including repeated point hits, promotion and ordered inserts. `point_blocks` counts Bloom
+probes after prefix and timestamp filtering. `point_bloom_negatives` counts those excluded
+without scanning row fingerprints. These counters do not measure physical NFS operations.
+
 ## Maintenance
 
 Each round acquires a shard lease and runs bounded tasks until no work remains or its runtime limit is reached:

@@ -44,6 +44,9 @@ final class ProcessMetrics {
 
     // ---- Decoding ----
     static final LongAdder decodedRecords = new LongAdder(), decodedRows = new LongAdder(), decodedBytes = new LongAdder();
+    // decodedRows counts validated wire rows. Materialization includes repeated point hits and range promotion.
+    static final LongAdder materializedRows = new LongAdder(), pointBlocks = new LongAdder(),
+            pointBloomNegatives = new LongAdder(), pointPromotions = new LongAdder();
     static final Latency decode = new Latency();
 
     // ---- Segment views in the read cache ----
@@ -93,6 +96,10 @@ final class ProcessMetrics {
         out.put("sealed_load_bytes", sealedLoadBytes.sum());
         out.put("decoded_records", decodedRecords.sum());
         out.put("decoded_rows", decodedRows.sum());
+        out.put("materialized_rows", materializedRows.sum());
+        out.put("point_blocks", pointBlocks.sum());
+        out.put("point_bloom_negatives", pointBloomNegatives.sum());
+        out.put("point_promotions", pointPromotions.sum());
         out.put("decoded_bytes", decodedBytes.sum());
         out.put("view_opens", viewOpens.sum());
         out.put("rebuilds", rebuilds.sum());

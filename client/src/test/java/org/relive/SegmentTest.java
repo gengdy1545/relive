@@ -360,6 +360,42 @@ public class SegmentTest {
         }
     }
 
+    @Test public void sealingAPointViewChecksExtremaWithoutPromotion() throws Exception {
+        long length;
+        try (var writer = writer()) {
+            append(writer, "80", 9, "00", "7f00", 4, "aa", "7f", 3, "ee", "80ff", 6, "bb");
+            length = writer.durable();
+        }
+        var seal = new Layout.Segment(id, "writer", Layout.State.SEALED, 0, 1, 2, length, 4, 3, 9, "7f", "80ff");
+        for (boolean warm : List.of(false, true)) {
+            try (var view = view()) {
+                if (warm) refresh(view);
+                long before = ProcessMetrics.materializedRows.sum();
+                view.loadThrough(seal);
+                assertTrue(view.loadedThrough(seal));
+                assertEquals(before, ProcessMetrics.materializedRows.sum());
+                assertEquals("bb", newest(view, "80ff", 6).value());
+                assertNull(newest(view, "80ff", 5));
+                assertEquals("7f", view.visible(new Protocol.Scan(null, false, null, false, false, 0), 10).next().key());
+                assertEquals("00", newest(view, "80", 9).value());
+            }
+        }
+        for (var bounds : List.of(List.of("7e", "80ff"), List.of("7f00", "80ff"),
+                List.of("7f", "80"), List.of("7f", "81"))) {
+            try (var view = view()) {
+                var falseSeal = new Layout.Segment(id, "writer", Layout.State.SEALED, 0, 1, 2, length, 4,
+                        3, 9, bounds.get(0), bounds.get(1));
+                assertThrows(IOException.class, () -> view.loadThrough(falseSeal));
+                assertFalse(view.loadedThrough(falseSeal));
+            }
+        }
+        try (var view = view()) {
+            var wrongTime = new Layout.Segment(id, "writer", Layout.State.SEALED, 0, 1, 2, length, 4, 3, 10, null, null);
+            assertThrows(IOException.class, () -> view.loadThrough(wrongTime));
+            view.loadThrough(new Layout.Segment(id, "writer", Layout.State.SEALED, 0, 1, 2, length, 4, 3, 9, null, null));
+        }
+    }
+
     @Test public void sealedSegmentsEndAtTheirFinalLengthOrFail() throws Exception {
         long sealed;
         try (var writer = writer()) {

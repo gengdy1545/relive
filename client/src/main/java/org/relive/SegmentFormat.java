@@ -66,6 +66,11 @@ final class SegmentFormat {
 
     /** Reads the record at {@code from} of a segment's bytes. */
     static Parsed parse(byte[] data, int from) {
+        return parse(data, from, true);
+    }
+
+    /** The compact point index requests validation only. A valid record then has no row list. */
+    static Parsed parse(byte[] data, int from, boolean materialize) {
         int remaining = data.length - from;
         if (remaining < 4) return new Parsed(Status.INCOMPLETE, null, -1);
         var buffer = ByteBuffer.wrap(data);
@@ -75,19 +80,22 @@ final class SegmentFormat {
         if (remaining < OVERHEAD + length) return new Parsed(Status.INCOMPLETE, null, next);
         if (crc(data, from, 4 + length) != buffer.getInt(from + 4 + length)) return new Parsed(Status.INVALID, null, next);
         try {
-            return new Parsed(Status.COMPLETE, payload(buffer, from + 4, length), next);
+            return new Parsed(Status.COMPLETE, payload(buffer, from + 4, length, materialize), next);
         } catch (IOException malformed) {
             return new Parsed(Status.INVALID, null, next);
         }
     }
 
-    private static List<SortedRun.Row> payload(ByteBuffer buffer, int from, int length) throws IOException {
+    private static List<SortedRun.Row> payload(ByteBuffer buffer, int from, int length, boolean materialize) throws IOException {
         var in = buffer.slice(from, length);
         if (length < 4) throw new IOException("Truncated record");
         int count = in.getInt();
         if (count < 1 || count > MAX_ROWS || count > length / 4) throw new IOException("Invalid record row count");
-        var rows = new ArrayList<SortedRun.Row>(count);
-        for (int i = 0; i < count; i++) rows.add(RowCodec.decode(in));
+        var rows = materialize ? new ArrayList<SortedRun.Row>(count) : null;
+        for (int i = 0; i < count; i++) {
+            if (materialize) rows.add(RowCodec.decode(in));
+            else RowCodec.skip(in);
+        }
         if (in.hasRemaining()) throw new IOException("Trailing record bytes");
         return rows;
     }

@@ -33,6 +33,20 @@ final class RowCodec {
         return out.array();
     }
 
+    /** Validate a row in place without constructing strings or a Row. */
+    static void skip(ByteBuffer in) throws IOException {
+        if (in.remaining() < OVERHEAD) throw new IOException("Truncated row");
+        int key = in.getInt();
+        if (key < 1 || key > MAX_FIELD_BYTES || key > in.remaining() - 12)
+            throw new IOException("Invalid key length");
+        in.position(in.position() + key);
+        if (in.getLong() < 0) throw new IOException("Invalid row timestamp");
+        int value = in.getInt();
+        if (value < -1 || value > MAX_FIELD_BYTES || value > in.remaining())
+            throw new IOException("Invalid value length");
+        if (value > 0) in.position(in.position() + value);
+    }
+
     static SortedRun.Row decode(ByteBuffer in) throws IOException {
         String key = hex(in, 1);
         if (in.remaining() < 12) throw new IOException("Invalid row encoding");

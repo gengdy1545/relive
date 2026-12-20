@@ -51,6 +51,9 @@ final class SegmentView implements ReadCache.Resource {
     private final SegmentFile file;
     private final Coalescer<Long> fresh;
     private final ConcurrentSkipListMap<Version, Entry> rows = new ConcurrentSkipListMap<>();
+    // Refresh and promotion run under the view monitor. Protect the compact index separately
+    // so a query with an earlier bound never waits for another query's filesystem I/O.
+    private volatile SegmentPointIndex compact = new SegmentPointIndex();
     // Written under this monitor: the end of the decoded prefix; zero until the header is checked.
     private volatile long decoded;
     // Under this monitor: the timestamp range of the decoded rows, and the final length checked against its seal.
@@ -123,11 +126,15 @@ final class SegmentView implements ReadCache.Resource {
     synchronized void loadThrough(Layout.Segment sealed) throws IOException {
         loadThrough(sealed.length());
         if (checked == sealed.length()) return;
-        if (rows.isEmpty() || sealed.lower() != null && !rows.firstKey().key().equals(sealed.lower())
-                || sealed.upper() != null && !rows.lastKey().key().equals(sealed.upper())
-                || minTs != sealed.minTs() || maxTs != sealed.maxTs())
+        if (compact != null ? !compact.matchesSeal(sealed) : !orderedMatchesSeal(sealed))
             throw new IOException("Segment differs from its seal: " + path);
         checked = sealed.length();
+    }
+
+    private boolean orderedMatchesSeal(Layout.Segment sealed) {
+        return !rows.isEmpty() && (sealed.lower() == null || rows.firstKey().key().equals(sealed.lower()))
+                && (sealed.upper() == null || rows.lastKey().key().equals(sealed.upper()))
+                && minTs == sealed.minTs() && maxTs == sealed.maxTs();
     }
 
     /**
@@ -140,7 +147,11 @@ final class SegmentView implements ReadCache.Resource {
         if (length < SegmentFormat.HEADER_BYTES) throw new IOException("Invalid final length of segment " + path);
         if (finalLength >= 0 && finalLength != length) throw new IOException("Segment sealed at two final lengths: " + path);
         finalLength = length;
-        if (decoded > length) truncate(length);
+        if (decoded > length) {
+            // A previously observed unconfirmed suffix must not survive a shorter seal.
+            promote();
+            truncate(length);
+        }
         if (decoded == length) return;
         ProcessMetrics.sealedLoads.increment();
         if (local != null) ProcessMetrics.sealedLocalLoads.increment();
@@ -348,11 +359,21 @@ final class SegmentView implements ReadCache.Resource {
             position = SegmentFormat.HEADER_BYTES;
         }
         while (position < limit) {
-            var parsed = SegmentFormat.parse(data, position);
+            var parsed = SegmentFormat.parse(data, position, compact == null);
             switch (parsed.status()) {
                 case COMPLETE -> {
                     if (parsed.next() > limit) return new Progress(position, Stop.BAD, false);
-                    apply(decoded + position, parsed.rows());
+                    if (compact == null) {
+                        apply(decoded + position, parsed.rows());
+                        ProcessMetrics.materializedRows.add(parsed.rows().size());
+                    } else {
+                        int count = java.nio.ByteBuffer.wrap(data).getInt(position + 4);
+                        synchronized (rows) {
+                            compact.append(data, position, parsed.next(), decoded + position);
+                            weight = 1024 + compact.weight();
+                        }
+                        countRows(count);
+                    }
                     position = parsed.next();
                 }
                 case INCOMPLETE -> { return new Progress(position, Stop.PARTIAL, false); }
@@ -387,9 +408,29 @@ final class SegmentView implements ReadCache.Resource {
             maxTs = Math.max(maxTs, row.ts());
         }
         weight += added;
+        countRows(record.size());
+    }
+
+    private void countRows(int count) {
         ProcessMetrics.decodedRecords.increment();
-        ProcessMetrics.decodedRows.add(record.size());
-        if (rebuilding) ProcessMetrics.rebuildRows.add(record.size());
+        ProcessMetrics.decodedRows.add(count);
+        if (rebuilding) ProcessMetrics.rebuildRows.add(count);
+    }
+
+    /** Range cursors and removal of an excluded suffix need the ordered representation. */
+    private synchronized void promote() {
+        if (compact == null) return;
+        synchronized (rows) {
+            weight = 1024;
+            compact.visit((start, row) -> {
+                rows.put(new Version(row.key(), row.ts()), new Entry(row, start));
+                weight += footprint(row);
+                minTs = Math.min(minTs, row.ts());
+                maxTs = Math.max(maxTs, row.ts());
+            });
+            compact = null;
+            ProcessMetrics.pointPromotions.increment();
+        }
     }
 
     /** Approximate heap bytes of one decoded row: map node, version, entry and compact strings. */
@@ -417,12 +458,18 @@ final class SegmentView implements ReadCache.Resource {
     SortedRun.Rows visible(Protocol.Scan scan, long ts) { return visible(scan, ts, Long.MAX_VALUE); }
 
     /** As {@link #visible(Protocol.Scan, long)} over the records that start before {@code bound}. */
-    SortedRun.Rows visible(Protocol.Scan scan, long ts, long bound) { return new VisibleRows(scan, ts, bound); }
+    SortedRun.Rows visible(Protocol.Scan scan, long ts, long bound) {
+        if (compact != null) promote();
+        return new VisibleRows(scan, ts, bound);
+    }
 
     SortedRun.Row newest(String key, long ts) { return newest(key, ts, Long.MAX_VALUE); }
 
     /** The newest version of a key at or below {@code ts} among the records that start before {@code bound}. */
     SortedRun.Row newest(String key, long ts, long bound) {
+        if (compact != null) synchronized (rows) {
+            if (compact != null) return compact.newest(key, ts, bound);
+        }
         var found = rows.ceilingEntry(new Version(key, ts));
         while (found != null && found.getKey().key().equals(key)) {
             if (found.getValue().recordStart() < bound) return found.getValue().row();
