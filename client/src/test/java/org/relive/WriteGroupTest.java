@@ -51,6 +51,26 @@ public class WriteGroupTest {
 
     private static String key(int number) { return String.format(java.util.Locale.ROOT, "%08x", number); }
 
+    @Test(timeout = 25000) public void switchingKeepsTheSameClientAndRequiresAHealthyWriter() throws Exception {
+        var c = config(1 << 20, SegmentFormat.MAX_PAYLOAD_BYTES);
+        var client = ReliveClient.openExisting(c, store);
+        try (client; var reader = ReliveClient.openExisting(c, store, true)) {
+            assertThrows(IOException.class, () -> reader.switchGroupWait("a", 0, 1000));
+            client.write("a", write(1, 1));
+            var initial = client.switchGroupWait("a", 0, 1000);
+            assertEquals(4, initial.targetRequests());
+            assertThrows(IOException.class, () -> client.switchGroupWait("a", 0, 0));
+            var same = client.switchGroupWait("a", 1000, 1000);
+            assertEquals(new ReliveClient.GroupWait(initial.writerId(), 1000, 1000, 4), same);
+            var changed = client.switchGroupWait("a", 1000, 0);
+            assertEquals(new ReliveClient.GroupWait(initial.writerId(), 1000, 0, 4), changed);
+            assertEquals(1, client.write("a", write(2, 1)).rows());
+            assertEquals(List.of(key(1), key(2)), new ArrayList<>(read(reader).keySet()));
+            assertEquals(2, client.stats().fineTimings().get("append_fsync")[0]);
+        }
+        assertThrows(IOException.class, () -> client.switchGroupWait("a", 0, 1000));
+    }
+
     @Test(timeout = 25000) public void boundedWaitGroupsConcurrentRequestsAndDrainsASingleton() throws Exception {
         var c = config(1 << 20, SegmentFormat.MAX_PAYLOAD_BYTES);
         var grouped = new ReliveClientConfig(c.cfsRoot(), c.index(), c.shards(), c.metastore(), c.publicationAttempts(),
@@ -211,8 +231,10 @@ public class WriteGroupTest {
                 var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
                 assertTrue(failure.getCause().getMessage(), failure.getCause().getMessage().contains("Write outcome unknown; retry the same rows"));
             }
-                // The next write goes to a new segment; the failed one is sealed after the two acknowledged records.
+            assertThrows(IOException.class, () -> client.switchGroupWait("a", 0, 1000));
+            // The next write goes to a new segment. The failed one seals after the two acknowledged records.
             client.write("a", write(5000, 1));
+            assertThrows(IOException.class, () -> client.switchGroupWait("a", 0, 1000));
         }
         var layout = layout();
         assertTrue(layout.segments().stream().allMatch(Layout.Segment::sealed));

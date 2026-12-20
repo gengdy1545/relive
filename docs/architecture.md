@@ -47,6 +47,18 @@ the record fills, or the queue reaches `group_commit.target_requests` (default 4
 whole FIFO prefix that fits. A sparse stream can pay the full wait and the scheduler may wake late.
 The setting controls only the deliberate wait, with no change to the storage format.
 
+To change this budget between phases, stop admission and drain all responses first, including
+requests still being encoded. Call `ReliveClient.switchGroupWait(shard, expectedMicros, newMicros)`
+once per existing writer. It compares and updates the wait under the same lock used for grouping.
+A successful response identifies the client and shard, both wait values and the unchanged request
+target. Equal wait values provide a control. The change is local to the open writer and leaves
+the active segment, cache, configured defaults and other writers alone.
+
+A busy, closed or read-only client cannot confirm a change. An append or force failure disqualifies
+the writer even if later appends recover. A mismatch or unresolved rotation also prevents a switch.
+There is no multi-client rollback. Only resume after every participant confirms. If any confirmation
+fails or is missing, keep admission closed and abandon that comparison.
+
 After a successful force, the writer publishes its durable end to readers in the same process and acknowledges every request in the record. A failed append or force retires the segment without advancing that end. The record's requests share an unknown outcome; previously acknowledged records remain valid. A failure before appending writes nothing. Retrying the same values is safe.
 
 Opening a writable client starts spare preparation for every shard. Preparation creates and forces the segment and directory, then registers READY. Activation waits **5,200 ms after confirmation**, measured on the writer's monotonic clock. Wall-clock event timestamps do not establish eligibility. The first write also waits; `openReader` creates no writers and rejects writes.
@@ -99,6 +111,22 @@ READY and ACTIVE segments have no pruning statistics. Sealed segments and SSTs a
 Readers check file statistics as files are opened or decoded; flush checks every input statistic. A mismatch fails the operation. A wrong descriptor that excludes a file cannot be detected by the read that skipped it.
 
 Clients share a byte-bounded cache of open files, decoded segment prefixes and SST blocks. Idle sealed segments and SSTs are evicted before growing segments. Query pins can exceed the budget; process statistics report the excess. Evicted segments are decoded again from their headers.
+
+For foreground SST input, `Stats.timings()` and `Stats.fineTimings()` expose three stages under
+each of the `level0_` and `level1_` prefixes.
+
+| Suffix | One measurement |
+| --- | --- |
+| `size` | A size call, including preflight and constructor checks |
+| `open_read` | A range read while opening the run, including the entire tail and any directory continuation |
+| `data_read` | A later range read for one or more blocks |
+
+The first three entries of a regular histogram give calls, failures and returned bytes.
+Entry 1 of the fine histogram gives summed nanoseconds. Short or missing range responses
+count as failures. A later checksum failure does not undo a successful input call. Cache
+hits incur no input calls. A shared input charges the client that opened it, so sum across
+all clients and sample after drain for exact reconciliation. Input times may overlap and
+exclude decoding, cache waits and handle acquisition. They cannot establish a query percentile.
 
 ### Growing segment point index
 

@@ -60,7 +60,8 @@ final class ShardWriter {
     private final long segmentBytes, segmentRows, prepareTimeoutNanos, readyWaitNanos;
     private final int maxRecordBytes;
     private final int targetRequests;
-    private final long groupWaitNanos;
+    /** Guarded by the writer lock, including the entire group wait. */
+    private long groupWaitNanos;
     private final Executor preparation, background;
     private final ClientMetrics metrics;
     private final ReentrantLock lock = new ReentrantLock(true);
@@ -68,9 +69,11 @@ final class ShardWriter {
     private final java.util.ArrayDeque<Pending> queue = new java.util.ArrayDeque<>();
     private long queuedBytes;
     private boolean leading;
+    private int waitingCallers;
     /** Rotations completed by this writer; a waiter that sees it change waited behind a rotation. */
     private volatile long rotationCount;
     // Guarded by lock.
+    private boolean writeFailed;
     private SegmentWriter current;
     private Prepared next;
     private CompletableFuture<Prepared> preparing;
@@ -130,6 +133,39 @@ final class ShardWriter {
     }
 
     /**
+     * Changes only the deliberate wait, returning the unchanged request target. The caller must stop ingress and
+     * drain all responses first. An append failure permanently disqualifies this writer from switching, even
+     * after normal segment rotation has restored its ability to append.
+     */
+    int switchGroupWait(int expectedWaitMicros, int newWaitMicros) throws IOException {
+        var expected = new ReliveClientConfig.GroupCommit(expectedWaitMicros, targetRequests);
+        var replacement = new ReliveClientConfig.GroupCommit(newWaitMicros, targetRequests);
+        if (lock.isHeldByCurrentThread() || !lock.tryLock()) throw new IOException("Writer is busy");
+        try {
+            synchronized (queue) {
+                if (closed) throw new IOException("Writer is closed");
+                if (leading || !queue.isEmpty() || waitingCallers != 0) throw new IOException("Pending writes");
+                if (writeFailed || retiring != null || rotation != null || preparationFailed || !abandoned.isEmpty()
+                        || preparing != null && preparing.isCompletedExceptionally())
+                    throw new IOException("Writer failed or has an unresolved segment transition");
+                if (groupWaitNanos != TimeUnit.MICROSECONDS.toNanos(expected.maxWaitMicros()))
+                    throw new IOException("Unexpected group wait");
+                groupWaitNanos = TimeUnit.MICROSECONDS.toNanos(replacement.maxWaitMicros());
+                return targetRequests;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** A signalled caller may still be waiting to regain the monitor after the queue drains. */
+    private void waitForQueue() throws InterruptedException {
+        waitingCallers++;
+        try { queue.wait(); }
+        finally { waitingCallers--; }
+    }
+
+    /**
      * Appends and forces the write's rows, possibly in one record with concurrent writes. A failure before the record's
      * write began, such as an unavailable rotation, wrote nothing; a failure after it began leaves the outcome unknown
      * and retires the segment.
@@ -140,7 +176,7 @@ final class ShardWriter {
         synchronized (queue) {
             // Nothing is queued yet, so an interrupt here leaves nothing written.
             while (queuedBytes > 0 && queuedBytes + rows.bytes().length > maxRecordBytes) {
-                try { queue.wait(); }
+                try { waitForQueue(); }
                 catch (InterruptedException interrupt) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting for the writer; nothing was written", interrupt);
@@ -151,7 +187,7 @@ final class ShardWriter {
             queue.notifyAll();
             // A queued write is taken by whichever writer leads; its caller waits for the outcome, not interruptibly.
             while (!write.done && leading) {
-                try { queue.wait(); }
+                try { waitForQueue(); }
                 catch (InterruptedException interrupt) { interrupted = true; }
             }
             leader = !write.done;
@@ -257,8 +293,10 @@ final class ShardWriter {
             if (segment.rows() >= segmentRows || segment.durable() >= segmentBytes) leave();
             else collectSpare();
         } catch (IOException | RuntimeException error) {
+            writeFailed = true;
             failure = error;
         } catch (Error error) {
+            writeFailed = true;
             // The record may or may not have been written; its writers learn an unknown outcome, the leader the error.
             finish(group, new UnknownOutcome(error), rotating);
             throw error;

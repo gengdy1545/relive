@@ -4,6 +4,7 @@ import org.relive.MetaStore.IndexCatalog;
 import org.relive.MetaStore.Shard;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -51,6 +52,7 @@ public final class ReliveClient implements AutoCloseable {
     private final UUID storageId;
     /** Clients with equal locations read the same metadata and share layouts. */
     private final Object layoutLocation;
+    private final UUID clientId = UUID.randomUUID();
     private final String owner;
     /** This host's boot and the device of the mount superblock holding the index's files; null when unknown. */
     private final String mount;
@@ -72,7 +74,11 @@ public final class ReliveClient implements AutoCloseable {
      * microseconds and 32 power-of-two microsecond buckets: encode, writer_wait (from asking for the writer until the
      * write of the record holding the request began), append_write and append_fsync (per record, which may hold several
      * requests), rotation (spare wait and publication of a rotation), spare_wait, activation_wait, initial_activation_wait, and prepare
-     * with its parts prepare_create and prepare_register. {@code reads} counts, summed over scans, the files of each
+     * with its parts prepare_create and prepare_register. For each of {@code level0} and {@code level1}, {@code _size}
+     * times input size checks, {@code _open_read} the tail and any directory continuation, and {@code _data_read}
+     * subsequent block ranges. Range samples count returned bytes, including short responses. Throws, missing and
+     * wrong-length responses count as failed calls. Validation after the input returns is outside these timings.
+     * {@code reads} counts, summed over scans, the files of each
      * kind ({@code active}, {@code ready}, {@code sealed}, {@code level0}, {@code level1}) in a query's layout ({@code layout_*}) and
      * those its descriptors leave as candidates ({@code candidate_*}); SSTs excluded by a point scan's Bloom filter
      * ({@code bloom_negative_*}) and SSTs whose blocks a scan searches ({@code searched_*}); and opens, read requests
@@ -239,7 +245,7 @@ public final class ReliveClient implements AutoCloseable {
         this.readOnly = readOnly;
         this.mount = mount(directory);
         // Readers on this host compare the suffix with their own to find writers that share their page cache.
-        this.owner = "client-" + UUID.randomUUID() + (mount == null ? "" : "@" + mount);
+        this.owner = "client-" + clientId + (mount == null ? "" : "@" + mount);
         this.cache = ReadCache.shared(config.readCacheBytes());
         LayoutCache.limit(config.reads().layoutCacheBytes());
     }
@@ -337,6 +343,22 @@ public final class ReliveClient implements AutoCloseable {
         metrics.writes.increment();
         metrics.writtenRows.add(request.rows().size());
         return new Protocol.Ack(request.rows().size());
+    }
+
+    /** The identity is stable for this open client and shard, and excludes host and mount details. */
+    public record GroupWait(String writerId, int previousWaitMicros, int maxWaitMicros, int targetRequests) {}
+
+    /**
+     * Compare and change the optional wait on an existing writer. Stop admission and drain every write
+     * response first, including callers still encoding their requests. Keep admission closed until all
+     * participating clients have confirmed. A failure does not roll back changes to other writers.
+     */
+    public GroupWait switchGroupWait(String shardId, int expectedWaitMicros, int newWaitMicros) throws IOException {
+        if (closed || readOnly) throw new IOException("No writable client");
+        var writer = writers.get(shard(shardId));
+        if (writer == null) throw new IOException("No existing writer for shard");
+        int target = writer.switchGroupWait(expectedWaitMicros, newWaitMicros);
+        return new GroupWait(clientId + "/" + shardId, expectedWaitMicros, newWaitMicros, target);
     }
 
     private ShardWriter writer(Shard shard) {
@@ -687,11 +709,12 @@ public final class ReliveClient implements AutoCloseable {
     private SortedRun openRun(Layout.Run ref) throws IOException {
         metrics.runOpens.increment();
         long started = System.nanoTime();
-        SortedRun.Input input;
+        RunInput input;
         while (true) {
             try {
-                input = ref.level() == 0 ? new SortedRun.FileInput(runPath(ref.id()), ref.bytes(), metrics.level0Io)
-                        : counted(objects().open(objectName(ref.id()), ref.bytes()), metrics.level1Io);
+                input = ref.level() == 0
+                        ? new RunInput(new SortedRun.FileInput(runPath(ref.id()), ref.bytes(), metrics.level0Io), metrics.level0Sst, null)
+                        : new RunInput(objects().open(objectName(ref.id()), ref.bytes()), metrics.level1Sst, metrics.level1Io);
                 input.size();
                 break;
             } catch (NoSuchFileException | java.io.EOFException unavailable) {
@@ -700,6 +723,8 @@ public final class ReliveClient implements AutoCloseable {
             }
         }
         var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes());
+        // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
+        input.opening = false;
         try {
             // The upper bound would cost a read of the last block; the others come with the directory.
             if (run.count() != ref.rows() || run.minTs() != ref.minTs() || run.maxTs() != ref.maxTs()
@@ -712,19 +737,48 @@ public final class ReliveClient implements AutoCloseable {
         }
     }
 
-    /** Counts an object's opening and range reads. */
-    private static SortedRun.Input counted(SortedRun.Input input, CfsIo io) {
-        io.opening();
-        return new SortedRun.Input() {
-            @Override public long size() throws IOException { return input.size(); }
-            @Override public java.nio.ByteBuffer read(int length, long offset) throws IOException {
-                io.pread();
-                var bytes = input.read(length, offset);
-                if (bytes != null) io.read(bytes.remaining());
-                return bytes;
+    /** Retains only the opener's counters. FileInput counts its own channel reads. */
+    private static final class RunInput implements SortedRun.Input {
+        private final SortedRun.Input input;
+        private final ClientMetrics.SstTimings timings;
+        private final CfsIo objectIo;
+        private boolean opening = true;
+
+        RunInput(SortedRun.Input input, ClientMetrics.SstTimings timings, CfsIo objectIo) {
+            this.input = input;
+            this.timings = timings;
+            this.objectIo = objectIo;
+            if (objectIo != null) objectIo.opening();
+        }
+
+        @Override public long size() throws IOException {
+            boolean completed = false;
+            long started = System.nanoTime();
+            try {
+                long size = input.size();
+                completed = true;
+                return size;
+            } finally {
+                timings.size.record(System.nanoTime() - started, completed);
             }
-            @Override public void close() throws IOException { input.close(); }
-        };
+        }
+
+        @Override public ByteBuffer read(int length, long offset) throws IOException {
+            if (objectIo != null) objectIo.pread();
+            ByteBuffer bytes = null;
+            long started = System.nanoTime();
+            try {
+                bytes = input.read(length, offset);
+                return bytes;
+            } finally {
+                long nanos = System.nanoTime() - started;
+                int returned = bytes == null ? -1 : bytes.remaining();
+                if (objectIo != null && bytes != null) objectIo.read(returned);
+                timings.read(opening, nanos, length, returned);
+            }
+        }
+
+        @Override public void close() throws IOException { input.close(); }
     }
 
     private ObjectStore objects() throws IOException {

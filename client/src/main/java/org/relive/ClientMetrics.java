@@ -57,6 +57,31 @@ final class ClientMetrics {
      * the process cache counts toward the client that opened it, once however many queries use it.
      */
     final CfsIo segmentIo = new CfsIo(), level0Io = new CfsIo(), level1Io = new CfsIo();
+    final SstTimings level0Sst = new SstTimings(), level1Sst = new SstTimings();
+
+    /** One sample per SortedRun.Input call. A range may span several blocks or require several file reads. */
+    static final class SstTimings {
+        final Latency size = new Latency();
+        private final Latency openRead = new Latency(), dataRead = new Latency();
+        private final LongAdder openBytes = new LongAdder(), dataBytes = new LongAdder();
+
+        void read(boolean opening, long nanos, int requested, int returned) {
+            (opening ? openRead : dataRead).record(nanos, returned == requested);
+            if (returned > 0) (opening ? openBytes : dataBytes).add(returned);
+        }
+
+        private static long[] snapshot(Latency timing, LongAdder bytes) {
+            var counts = timing.snapshot();
+            counts[2] = bytes.sum();
+            return counts;
+        }
+
+        void addTo(Map<String, long[]> timings, String level, boolean fine) {
+            timings.put(level + "_size", fine ? size.fine() : size.snapshot());
+            timings.put(level + "_open_read", fine ? openRead.fine() : snapshot(openRead, openBytes));
+            timings.put(level + "_data_read", fine ? dataRead.fine() : snapshot(dataRead, dataBytes));
+        }
+    }
 
     private static LongAdder[] adders(int count) {
         var adders = new LongAdder[count];
@@ -106,6 +131,8 @@ final class ClientMetrics {
         timings.put("prepare", prepare.snapshot());
         timings.put("prepare_create", prepareCreate.snapshot());
         timings.put("prepare_register", prepareRegister.snapshot());
+        level0Sst.addTo(timings, "level0", false);
+        level1Sst.addTo(timings, "level1", false);
         return timings;
     }
 
@@ -134,6 +161,8 @@ final class ClientMetrics {
         timings.put("query_sst", querySst.fine());
         timings.put("query_merge", queryMerge.fine());
         timings.put("query_total", queryTotal.fine());
+        level0Sst.addTo(timings, "level0", true);
+        level1Sst.addTo(timings, "level1", true);
         return timings;
     }
 }
