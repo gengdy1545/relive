@@ -10,6 +10,23 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class ReliveClientConfigTest {
+    @Test public void lowerBatchCannotOverrideTheHardLimit() throws Exception {
+        var base = java.nio.file.Files.readString(Path.of("../config/client.yaml"))
+                .replace("lower_max_input_bytes: 536870912", "lower_max_input_bytes: 100");
+        var temp = java.nio.file.Files.createTempFile("batch", ".yaml");
+        try {
+            java.nio.file.Files.writeString(temp, base);
+            assertEquals(100, ReliveClientConfig.load(temp).maintenance().lowerBatchBytes());
+            for (long target : new long[]{50, 0, 101}) {
+                java.nio.file.Files.writeString(temp, base.replace("maintenance:\n", "maintenance:\n  lower_batch_bytes: " + target + "\n"));
+                if (target == 50) assertEquals(target, ReliveClientConfig.load(temp).maintenance().lowerBatchBytes());
+                else assertThrows(IOException.class, () -> ReliveClientConfig.load(temp));
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(temp);
+        }
+    }
+
     @Test public void groupCommitIsOptInAndBounded() throws Exception {
         var example = Path.of("../config/client.yaml");
         assertEquals(new ReliveClientConfig.GroupCommit(0, 4), ReliveClientConfig.load(example).groupCommit());

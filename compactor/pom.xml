@@ -12,6 +12,13 @@
   <dependencies>
     <dependency><groupId>org.relive</groupId><artifactId>relive-client</artifactId></dependency>
     <dependency><groupId>com.google.code.gson</groupId><artifactId>gson</artifactId></dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId><artifactId>lambda</artifactId><version>${aws.sdk.version}</version>
+      <exclusions>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency><groupId>com.amazonaws</groupId><artifactId>aws-lambda-java-core</artifactId><version>1.2.1</version></dependency>
     <dependency><groupId>junit</groupId><artifactId>junit</artifactId></dependency>
   </dependencies>
   <build>

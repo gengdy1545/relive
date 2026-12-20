@@ -4,8 +4,6 @@ import org.relive.MetaStore.Lease;
 import org.relive.MetaStore.Shard;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -14,16 +12,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
-
-import static java.nio.file.StandardOpenOption.READ;
 
 /**
  * One bounded maintenance round over an index: sealed segments become level-0 SSTs, level-0 SSTs become
@@ -46,7 +38,17 @@ public final class Maintenance {
 
     /** {@code phases} are milliseconds; a flush's open, read, decode and sort are summed over its reading threads. */
     public record Task(String kind, String outcome, int inputs, long inputBytes, int outputs, long outputBytes,
-                       long outputRows, long millis, Map<String, Long> phases) {}
+                       long outputRows, long millis, Map<String, Long> phases, LowerInputs selection) {
+        public Task(String kind, String outcome, int inputs, long inputBytes, int outputs, long outputBytes,
+                    long outputRows, long millis, Map<String, Long> phases) {
+            this(kind, outcome, inputs, inputBytes, outputs, outputBytes, outputRows, millis, phases, null);
+        }
+    }
+
+    /** The run ID ties both inclusive key bounds to its flush event without logging application keys. */
+    public record InputOverlap(UUID id, long bytes, int overlappingFiles, long overlappingBytes) {}
+    public record LowerInputs(List<InputOverlap> level0, long level0Bytes, List<UUID> level1, long level1Bytes,
+                              long gapBytes, int joinedFiles) {}
     public record Segments(int ready, int active, int sealed, long sealedBytes, long oldestSealedMillis) {}
     public record Levels(int runs, long bytes) {}
     /** A READY segment never activated, or an ACTIVE one never sealed, for longer than stale_segment_ms. */
@@ -79,6 +81,7 @@ public final class Maintenance {
     private final ObjectStore objects;
     private final Options options;
     private final long deadline;
+    private final MaintenanceDispatch dispatch;
     private final String owner = "maintainer-" + UUID.randomUUID();
     private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(work -> {
         var thread = new Thread(work, "relive-lease");
@@ -86,7 +89,9 @@ public final class Maintenance {
         return thread;
     });
 
-    private Maintenance(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, Options options) {
+    private Maintenance(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, Options options,
+                        MaintenanceDispatch dispatch) {
+        this.dispatch = dispatch;
         this.config = config;
         this.metadata = metadata;
         this.objects = objects;
@@ -96,10 +101,16 @@ public final class Maintenance {
 
     /** Runs one round and returns one report per shard; a failed shard reports its first failure and the round continues. */
     public static List<ShardReport> runOnce(ReliveClientConfig config, Options options) throws IOException {
+        return runOnce(config, options, null);
+    }
+
+    /** With an explicit remote dispatch, all file transformations run on workers. No local fallback. */
+    public static List<ShardReport> runOnce(ReliveClientConfig config, Options options, MaintenanceDispatch dispatch)
+            throws IOException {
         try (var metadata = DynamoMetaStore.connect(config.metastore())) {
             var objects = config.objectStore() == null ? null : S3ObjectStore.connect(config.objectStore());
             try {
-                return new Maintenance(config, metadata, objects, options).run();
+                return new Maintenance(config, metadata, objects, options, dispatch).run();
             } finally {
                 if (objects != null) objects.close();
             }
@@ -109,7 +120,12 @@ public final class Maintenance {
     /** As {@link #runOnce}, with injected metadata and object storage. */
     static List<ShardReport> runOnce(ReliveClientConfig config, Options options, MetaStore metadata, ObjectStore objects)
             throws IOException {
-        return new Maintenance(config, metadata, objects, options).run();
+        return runOnce(config, options, metadata, objects, null);
+    }
+
+    static List<ShardReport> runOnce(ReliveClientConfig config, Options options, MetaStore metadata, ObjectStore objects,
+                                     MaintenanceDispatch dispatch) throws IOException {
+        return new Maintenance(config, metadata, objects, options, dispatch).run();
     }
 
     private List<ShardReport> run() throws IOException {
@@ -140,8 +156,8 @@ public final class Maintenance {
                 boolean progress = true;
                 while (progress && System.nanoTime() < deadline) {
                     layout = layouts.fresh();
-                    if (options.flush() && shouldFlush(layout)) tasks.add(flush(layouts, shard, storageId, held, layout));
-                    else if (options.lower() && objects != null && shouldLower(layout)) tasks.add(lower(layouts, shard, storageId, held, layout));
+                    if (options.flush() && shouldFlush(layout)) tasks.add(flush(layouts, storageId, held, layout));
+                    else if (options.lower() && objects != null && shouldLower(layout)) tasks.add(lower(layouts, storageId, held, layout));
                     else progress = false;
                 }
                 if (options.checkpoint()) checkpoint(layouts, shard);
@@ -222,245 +238,25 @@ public final class Maintenance {
                 .sorted(Comparator.comparingLong(Layout.Segment::sealedAt)).toList();
     }
 
-    /** Durations summed over a flush's reading threads. */
-    private static final class Phases {
-        final LongAdder open = new LongAdder(), read = new LongAdder(), decode = new LongAdder(), sort = new LongAdder();
-    }
-
-    /**
-     * Turns a batch of sealed segments, fixed from one layout, into level-0 SSTs. Sealed segments never change, so
-     * the batch is read concurrently without further layout reads; publication still requires the lease and every
-     * input to be sealed in the layout current at that time, and keeps every concurrent change.
-     */
-    private Task flush(LayoutReader layouts, Shard shard, UUID storageId, HeldLease held, Layout layout) throws IOException {
+    private Task flush(LayoutReader layouts, UUID storageId, HeldLease held, Layout layout) throws IOException {
         long started = System.nanoTime();
         var m = config.maintenance();
         var inputs = new ArrayList<Layout.Segment>();
-        long inputBytes = 0, inputRows = 0;
+        long inputBytes = 0;
         for (var segment : sealed(layout)) {
             if (!inputs.isEmpty() && inputBytes + segment.length() > m.flushMaxInputBytes()) break;
             inputs.add(segment);
             inputBytes += segment.length();
-            inputRows += segment.rows();
         }
-        var directory = config.cfsRoot().resolve(storageId.toString());
-        var phases = new Phases();
-        var sorted = readAll(directory, inputs, phases);
-        long read = System.nanoTime();
-        // Parallel writing must not split the output into more SSTs than its size calls for.
-        int parts = (int) Math.min(m.flushConcurrency(), Math.max(1, (inputBytes + m.sstBytes() - 1) / m.sstBytes()));
-        var outputs = writeAll(directory, partition(sorted, parts), Math.max(1, m.sstBytes()
-                / Math.max(32, inputBytes / Math.max(1, inputRows))));
-        if (!outputs.isEmpty()) try (var parent = FileChannel.open(directory, READ)) { parent.force(true); }
-        long wrote = System.nanoTime();
-        held.require();
-        var ids = inputs.stream().map(Layout.Segment::id).toList();
-        var event = new LayoutEvent.Flush(UUID.randomUUID(), UUID.randomUUID(), ids, outputs, System.currentTimeMillis());
-        long generation = layouts.publish(event, held.lease, current -> {
-            for (var id : ids) {
-                var segment = current.segment(id);
-                if (segment == null || !segment.sealed()) throw new IOException("Flush input is no longer sealed: " + id);
-            }
-            return true;
-        });
-        var spent = new LinkedHashMap<String, Long>();
-        spent.put("retirement_recorded", recordRetirement(shard, generation, event) ? 1L : 0L);
-        spent.put("concurrency", (long) m.flushConcurrency());
-        spent.put("partitions", (long) parts);
-        spent.put("open", millis(phases.open.sum()));
-        spent.put("read", millis(phases.read.sum()));
-        spent.put("decode", millis(phases.decode.sum()));
-        spent.put("sort", millis(phases.sort.sum()));
-        spent.put("read_wall", millis(read - started));
-        spent.put("merge_write", millis(wrote - read));
-        spent.put("publish", millis(System.nanoTime() - wrote));
-        return task("flush", "published@" + generation, inputs.size(), inputBytes, outputs, started, spent);
-    }
-
-    /**
-     * Reads, checks, decodes and sorts each input on its own thread: at most flush_concurrency files are open
-     * and at most flush_read_bytes of undecoded input is held at once. No read starts after the round's deadline.
-     */
-    private List<List<SortedRun.Row>> readAll(Path directory, List<Layout.Segment> inputs, Phases phases) throws IOException {
-        var m = config.maintenance();
-        var pool = flushThreads(inputs.size());
-        var budget = new Semaphore((int) m.flushReadBytes());
-        try {
-            var reads = new ArrayList<Future<List<SortedRun.Row>>>();
-            for (var segment : inputs) reads.add(pool.submit(() -> {
-                int permits = (int) Math.min(segment.length(), m.flushReadBytes());
-                budget.acquire(permits);
-                try {
-                    if (System.nanoTime() > deadline) throw new IOException("Maintenance round time limit reached");
-                    return read(directory, segment, phases);
-                } finally {
-                    budget.release(permits);
-                }
-            }));
-            var sorted = new ArrayList<List<SortedRun.Row>>();
-            for (var read : reads) sorted.add(join(read));
-            return sorted;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    private java.util.concurrent.ExecutorService flushThreads(int tasks) {
-        return Executors.newFixedThreadPool(Math.min(config.maintenance().flushConcurrency(), Math.max(1, tasks)), work -> {
-            var thread = new Thread(work, "relive-flush");
-            thread.setDaemon(true);
-            return thread;
-        });
-    }
-
-    /**
-     * Cuts sorted inputs at shared keys into at most {@code parts} ranges of similar row counts, so the versions of
-     * one key stay in one range and the ranges can be merged and written independently.
-     */
-    private static List<List<List<SortedRun.Row>>> partition(List<List<SortedRun.Row>> sorted, int parts) {
-        long total = sorted.stream().mapToLong(List::size).sum();
-        if (parts <= 1 || total == 0) return List.of(sorted);
-        long step = Math.max(1, total / (64L * parts));
-        var samples = new ArrayList<String>();
-        for (var rows : sorted) for (long i = Math.min(step / 2, rows.size() - 1L); i >= 0 && i < rows.size(); i += step)
-            samples.add(rows.get((int) i).key());
-        if (samples.isEmpty()) return List.of(sorted);
-        samples.sort(null);
-        var cuts = new ArrayList<String>();
-        for (int i = 1; i < parts; i++) {
-            String key = samples.get((int) ((long) i * samples.size() / parts));
-            if (cuts.isEmpty() || cuts.get(cuts.size() - 1).compareTo(key) < 0) cuts.add(key);
-        }
-        var partitions = new ArrayList<List<List<SortedRun.Row>>>();
-        var starts = new int[sorted.size()];
-        for (int p = 0; p <= cuts.size(); p++) {
-            var partition = new ArrayList<List<SortedRun.Row>>();
-            for (int i = 0; i < sorted.size(); i++) {
-                var rows = sorted.get(i);
-                int end = p == cuts.size() ? rows.size() : firstAtOrAfter(rows, cuts.get(p));
-                if (end > starts[i]) partition.add(rows.subList(starts[i], end));
-                starts[i] = end;
-            }
-            partitions.add(partition);
-        }
-        return partitions;
-    }
-
-    /** The index of the first row whose key is at or after {@code key}. */
-    private static int firstAtOrAfter(List<SortedRun.Row> rows, String key) {
-        int low = 0, high = rows.size();
-        while (low < high) {
-            int mid = (low + high) >>> 1;
-            if (rows.get(mid).key().compareTo(key) < 0) low = mid + 1;
-            else high = mid;
-        }
-        return low;
-    }
-
-    /** Merges and writes each key range on its own thread; the outputs are in key order. */
-    private List<Layout.Run> writeAll(Path directory, List<List<List<SortedRun.Row>>> partitions, long rowsPerOutput)
-            throws IOException {
-        var pool = flushThreads(partitions.size());
-        try {
-            var writes = new ArrayList<Future<List<Layout.Run>>>();
-            for (var partition : partitions) writes.add(pool.submit(() -> write(directory, partition, rowsPerOutput)));
-            var outputs = new ArrayList<Layout.Run>();
-            for (var write : writes) outputs.addAll(join(write));
-            return outputs;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    /** Merges one key range, collapsing repeated versions, into SSTs of about sst_bytes each. */
-    private List<Layout.Run> write(Path directory, List<List<SortedRun.Row>> inputs, long rowsPerOutput) throws IOException {
-        var sources = new ArrayList<SortedRun.Rows>();
-        long rows = 0;
-        for (var input : inputs) {
-            var iterator = input.iterator();
-            sources.add(() -> iterator.hasNext() ? iterator.next() : null);
-            rows += input.size();
-        }
-        var merged = new Merged(SortedRun.merge(sources, false));
-        var outputs = new ArrayList<Layout.Run>();
-        long emitted = 0;
-        while (merged.hasMore()) {
-            if (System.nanoTime() > deadline) throw new IOException("Maintenance round time limit reached");
-            var id = UUID.randomUUID();
-            var counted = new Counting(merged.chunk(config.maintenance().sstBytes()));
-            var written = SortedRun.writeFile(directory.resolve(id + ".sst"), counted, Math.max(1, Math.min(rowsPerOutput, rows - emitted)));
-            emitted += counted.rows;
-            outputs.add(run(id, 0, written, counted.rows));
-        }
-        return outputs;
-    }
-
-    private static <T> T join(Future<T> future) throws IOException {
-        try {
-            return future.get();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while flushing", interrupted);
-        } catch (ExecutionException failure) {
-            throw Futures.unwrap(failure);
-        }
-    }
-
-    /** A sealed segment's rows in order, read uncached; unlike a live reader, every record within its final length must be valid. */
-    private static List<SortedRun.Row> read(Path directory, Layout.Segment segment, Phases phases) throws IOException {
-        if (segment.empty()) return List.of();
-        var path = SegmentWriter.path(directory, segment.id());
-        if (segment.length() > SegmentFormat.MAX_SEGMENT_BYTES) throw new IOException("Segment exceeds the maintenance memory limit: " + path);
-        long started = System.nanoTime(), opened, read;
-        byte[] bytes;
-        try (var reader = new DirectReader(path, new CfsIo())) {
-            opened = System.nanoTime();
-            bytes = reader.readRange(0, segment.length());
-            read = System.nanoTime();
-        }
-        long closed = System.nanoTime();
-        phases.open.add(opened - started + closed - read);
-        phases.read.add(read - opened);
-        if (bytes.length < segment.length()) throw new IOException("Sealed segment is shorter than its final length: " + path);
-        if (!SegmentFormat.isHeader(bytes)) throw new IOException("Invalid segment header: " + path);
-        var rows = new ArrayList<SortedRun.Row>((int) Math.min(segment.rows(), bytes.length / 16));
-        int position = SegmentFormat.HEADER_BYTES;
-        long minTs = Long.MAX_VALUE, maxTs = Long.MIN_VALUE;
-        while (position < bytes.length) {
-            var parsed = SegmentFormat.parse(bytes, position);
-            if (parsed.status() != SegmentFormat.Status.COMPLETE || parsed.next() > bytes.length)
-                throw new IOException("Corrupt segment record at offset " + position + " of " + path);
-            for (var row : parsed.rows()) {
-                minTs = Math.min(minTs, row.ts());
-                maxTs = Math.max(maxTs, row.ts());
-            }
-            rows.addAll(parsed.rows());
-            position = parsed.next();
-        }
-        if (rows.size() != segment.rows()) throw new IOException("Segment row count differs from its seal: " + path);
-        long sorting = System.nanoTime();
-        phases.decode.add(sorting - closed);
-        rows.sort(null);
-        phases.sort.add(System.nanoTime() - sorting);
-        // Readers exclude the segment by these statistics, so ones that disagree with its records are reported.
-        if (minTs != segment.minTs() || maxTs != segment.maxTs()
-                || segment.lower() != null && !rows.get(0).key().equals(segment.lower())
-                || segment.upper() != null && !rows.get(rows.size() - 1).key().equals(segment.upper()))
-            throw new IOException("Segment statistics differ from its seal: " + path);
-        return rows;
+        return execute(layouts, held, storageId, inputs, null, started);
     }
 
     private static long millis(long nanos) { return TimeUnit.NANOSECONDS.toMillis(nanos); }
 
-    private static Layout.Run run(UUID id, int level, SortedRun.Written written, long rows) {
-        return new Layout.Run(id, level, written.bytes(), rows, written.bounds().lower(), written.bounds().upper(),
-                written.minTs(), written.maxTs());
-    }
-
     private static Task task(String kind, String outcome, int inputs, long inputBytes, List<Layout.Run> outputs, long started,
-                             Map<String, Long> phases) {
+                             Map<String, Long> phases, LowerInputs selection) {
         return new Task(kind, outcome, inputs, inputBytes, outputs.size(), outputs.stream().mapToLong(Layout.Run::bytes).sum(),
-                outputs.stream().mapToLong(Layout.Run::rows).sum(), millis(System.nanoTime() - started), phases);
+                outputs.stream().mapToLong(Layout.Run::rows).sum(), millis(System.nanoTime() - started), phases, selection);
     }
 
     /**
@@ -591,165 +387,121 @@ public final class Maintenance {
         return layout.level0().size() >= m.lowerMinRuns() || bytes >= m.lowerMinBytes();
     }
 
-    private Task lower(LayoutReader layouts, Shard shard, UUID storageId, HeldLease held, Layout layout) throws IOException {
+    private Task lower(LayoutReader layouts, UUID storageId, HeldLease held, Layout layout) throws IOException {
         long started = System.nanoTime();
-        // Versions are immutable, so any subset of level 0 may be lowered; older runs first. The limit counts level 0
-        // only: every lowering rewrites the level-1 runs its batch overlaps, so a batch that shrank as level 1 grew would
-        // rewrite level 1 once per small batch.
-        var level0 = new ArrayList<Layout.Run>();
-        long level0Bytes = 0;
-        for (var run : layout.level0()) {
-            if (!level0.isEmpty() && level0Bytes + run.bytes() > config.maintenance().lowerMaxInputBytes()) break;
-            level0.add(run);
-            level0Bytes += run.bytes();
-        }
-        var level1 = overlapping(layout.level1(), level0);
-        long inputBytes = level0Bytes + level1.stream().mapToLong(Layout.Run::bytes).sum();
-        var all = new ArrayList<>(level0);
-        all.addAll(level1);
-        var directory = config.cfsRoot().resolve(storageId.toString());
-        var opened = new ArrayList<SortedRun>();
-        try {
-            for (var run : all) opened.add(open(directory, storageId, run));
-            var sources = new ArrayList<SortedRun.Rows>();
-            for (var run : opened) sources.add(run.rows(null, false, null, false, false));
-            var merged = new Merged(SortedRun.merge(sources, false));
-            long totalRows = all.stream().mapToLong(Layout.Run::rows).sum();
-            long rowBytes = Math.max(32, inputBytes / Math.max(1, totalRows));
-            long estimate = Math.max(1, config.maintenance().sstBytes() / rowBytes);
-            var outputs = new ArrayList<Layout.Run>();
-            long emitted = 0, writing = 0, uploading = 0;
-            while (merged.hasMore()) {
-                var id = UUID.randomUUID();
-                var local = Files.createTempFile(options.temporary(), "relive-l1-", ".sst");
-                SortedRun.Written written;
-                try {
-                    Files.delete(local);
-                    long began = System.nanoTime();
-                    var counted = new Counting(merged.chunk(config.maintenance().sstBytes()));
-                    written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
-                    long localWritten = System.nanoTime();
-                    objects.put(ReliveClient.objectName(storageId, id), local);
-                    writing += localWritten - began;
-                    uploading += System.nanoTime() - localWritten;
-                    emitted += counted.rows;
-                    outputs.add(run(id, 1, written, counted.rows));
-                } finally {
-                    Files.deleteIfExists(local);
-                }
-                held.require();
+        var limits = config.maintenance();
+        var selection = select(layout.level0(), layout.level1(), limits.lowerBatchBytes(), limits.lowerMaxInputBytes());
+        return execute(layouts, held, storageId, List.of(), selection, started);
+    }
+
+    private Task execute(LayoutReader layouts, HeldLease held, UUID storageId, List<Layout.Segment> segments,
+                         Selection selection, long started) throws IOException {
+        var lease = held.lease;
+        var job = UUID.randomUUID();
+        var result = MaintenanceDispatch.execute(dispatch, config, storageId, options.temporary(), objects,
+                lease, job, segments, selection, deadline, held::require);
+        var outputs = result.outputs();
+        var phases = new LinkedHashMap<>(result.phases());
+        long publishing = System.nanoTime();
+        var inputs = selection == null ? null : selection.inputs();
+        LayoutEvent event = selection == null
+                ? new LayoutEvent.Flush(job, job, segments.stream().map(Layout.Segment::id).toList(), outputs, System.currentTimeMillis())
+                : new LayoutEvent.Lower(job, job, selection.level0().stream().map(Layout.Run::id).toList(),
+                        inputs.level1(), outputs, System.currentTimeMillis());
+        // Leave room for partition/sort keys and attributes in the DynamoDB item.
+        if (event.encode().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 390 * 1024)
+            throw new IOException("Maintenance event exceeds DynamoDB budget");
+        held.require();
+        long generation = layouts.publish(event, lease, current -> {
+            held.require();
+            if (System.nanoTime() >= deadline) throw new IOException("Maintenance publication deadline reached");
+            if (selection == null) {
+                for (var segment : segments)
+                    if (!segment.equals(current.segment(segment.id()))) throw new IOException("Flush input changed");
+            } else if (!current.level0().containsAll(selection.level0())
+                    || !current.level1().containsAll(selection.level1())
+                    || !new java.util.HashSet<>(overlapping(current.level1(), selection.level0()))
+                    .equals(new java.util.HashSet<>(selection.level1()))) {
+                throw new IOException("Compaction inputs changed");
             }
-            long uploaded = System.nanoTime();
-            var l0Ids = level0.stream().map(Layout.Run::id).toList();
-            var l1Ids = level1.stream().map(Layout.Run::id).toList();
-            var event = new LayoutEvent.Lower(UUID.randomUUID(), UUID.randomUUID(), l0Ids, l1Ids, outputs, System.currentTimeMillis());
-            long generation = layouts.publish(event, held.lease, current -> {
-                for (var id : l0Ids) if (current.level0().stream().noneMatch(run -> run.id().equals(id)))
-                    throw new IOException("Lowering input left level 0: " + id);
-                for (var id : l1Ids) if (current.level1().stream().noneMatch(run -> run.id().equals(id)))
-                    throw new IOException("Lowering input left level 1: " + id);
-                return true;
-            });
-            var spent = new LinkedHashMap<String, Long>();
-            spent.put("retirement_recorded", recordRetirement(shard, generation, event) ? 1L : 0L);
-            spent.put("merge_write", millis(writing));
-            spent.put("upload", millis(uploading));
-            spent.put("publish", millis(System.nanoTime() - uploaded));
-            return task("lower", "published@" + generation, all.size(), inputBytes, outputs, started, spent);
-        } finally {
-            SortedRun.closeAll(opened);
+            try { current.apply(event); }
+            catch (IllegalArgumentException invalid) { throw new IOException("Invalid maintenance replacement", invalid); }
+            return true;
+        });
+        phases.put("retirement_recorded", recordRetirement(lease.shard(), generation, event) ? 1L : 0L);
+        phases.put("publish", millis(System.nanoTime() - publishing));
+        if (dispatch != null) MaintenanceGc.confirm(config.cfsRoot().resolve(storageId.toString()), lease, job, outputs);
+        return task(selection == null ? "flush" : "lower", "published@" + generation,
+                inputs == null ? segments.size() : selection.level0().size() + selection.level1().size(),
+                inputs == null ? segments.stream().mapToLong(Layout.Segment::length).sum()
+                        : inputs.level0Bytes() + inputs.level1Bytes(), outputs, started, phases, inputs);
+    }
+
+    record Selection(List<Layout.Run> level0, List<Layout.Run> level1, LowerInputs inputs) {}
+
+    // Preserve FIFO, including progress on a single oversized run. Never extend a batch past the hard limit.
+    private static List<Layout.Run> batch(List<Layout.Run> runs, long target) {
+        int count = 0;
+        long remaining = target;
+        for (var run : runs) {
+            if (count > 0 && run.bytes() > remaining) break;
+            remaining -= run.bytes();
+            count++;
         }
+        return runs.subList(0, count);
+    }
+
+    private static long bytes(List<Layout.Run> runs) {
+        return runs.stream().mapToLong(Layout.Run::bytes).sum();
+    }
+
+    static Selection select(List<Layout.Run> queue, List<Layout.Run> existing, long target, long limit) {
+        var first = batch(queue, target);
+        var old = overlapping(existing, first);
+        long oldBytes = bytes(old);
+        long fresh = bytes(first);
+        int joined = 0;
+        if (target < limit && first.size() < queue.size() && oldBytes > fresh) {
+            var next = batch(queue.subList(first.size(), queue.size()), target);
+            long extra = bytes(next);
+            // The second batch must fit wholly inside the first envelope, and independently touch
+            // exactly the same expensive L1 inputs. Thus joining cannot pull another L1 file in.
+            if (extra <= limit - fresh && oldBytes > fresh + extra && contains(first, next)
+                    && overlapping(old, next).size() == old.size()) {
+                joined = next.size();
+                fresh += extra;
+            }
+        }
+        var chosen = List.copyOf(queue.subList(0, first.size() + joined));
+        var touched = new java.util.HashSet<UUID>();
+        var overlaps = new ArrayList<InputOverlap>();
+        for (var run : chosen) {
+            int files = 0;
+            long size = 0;
+            for (var prior : old) {
+                if (!run.overlaps(prior)) continue;
+                touched.add(prior.id());
+                files++;
+                size += prior.bytes();
+            }
+            overlaps.add(new InputOverlap(run.id(), run.bytes(), files, size));
+        }
+        long gap = old.stream().filter(r -> !touched.contains(r.id())).mapToLong(Layout.Run::bytes).sum();
+        var details = new LowerInputs(List.copyOf(overlaps), fresh, old.stream().map(Layout.Run::id).toList(),
+                oldBytes, gap, joined);
+        return new Selection(chosen, old, details);
+    }
+
+    private static boolean contains(List<Layout.Run> first, List<Layout.Run> next) {
+        String lower = first.stream().map(Layout.Run::lower).min(Comparator.naturalOrder()).orElseThrow();
+        String upper = first.stream().map(Layout.Run::upper).max(Comparator.naturalOrder()).orElseThrow();
+        return next.stream().allMatch(r -> lower.compareTo(r.lower()) <= 0 && upper.compareTo(r.upper()) >= 0);
     }
 
     private static List<Layout.Run> overlapping(List<Layout.Run> level1, List<Layout.Run> inputs) {
         String lower = inputs.stream().map(Layout.Run::lower).min(Comparator.naturalOrder()).orElseThrow();
         String upper = inputs.stream().map(Layout.Run::upper).max(Comparator.naturalOrder()).orElseThrow();
         return level1.stream().filter(run -> run.lower().compareTo(upper) <= 0 && run.upper().compareTo(lower) >= 0).toList();
-    }
-
-    private SortedRun open(Path directory, UUID storageId, Layout.Run run) throws IOException {
-        var input = run.level() == 0 ? new SortedRun.FileInput(directory.resolve(run.id() + ".sst"), run.bytes(), new CfsIo())
-                : new ReadAhead(objects.open(ReliveClient.objectName(storageId, run.id()), run.bytes()));
-        return new SortedRun(input);
-    }
-
-    /** A merged stream cut into chunks at key boundaries. */
-    private static final class Merged {
-        private final SortedRun.Rows source;
-        private SortedRun.Row pending;
-        private SortedRun.Row previous;
-
-        Merged(SortedRun.Rows source) throws IOException {
-            this.source = source;
-            pending = source.next();
-        }
-
-        boolean hasMore() { return pending != null; }
-
-        /** Versions identical across inputs collapse; differing copies fail the task. */
-        SortedRun.Rows chunk(long targetBytes) {
-            return new SortedRun.Rows() {
-                private long bytes;
-                private boolean first = true;
-
-                @Override public SortedRun.Row next() throws IOException {
-                    while (pending != null) {
-                        var row = pending;
-                        if (previous != null && previous.compareTo(row) == 0) {
-                            if (!java.util.Objects.equals(previous.value(), row.value()))
-                                throw new IOException("Conflicting values of version " + row.key() + "@" + row.ts());
-                            pending = source.next();
-                            continue;
-                        }
-                        if (!first && bytes > targetBytes && !row.key().equals(previous.key())) return null;
-                        pending = source.next();
-                        first = false;
-                        bytes += RowCodec.size(row);
-                        previous = row;
-                        return row;
-                    }
-                    return null;
-                }
-            };
-        }
-    }
-
-    private static final class Counting implements SortedRun.Rows {
-        private final SortedRun.Rows source;
-        private long rows;
-
-        Counting(SortedRun.Rows source) { this.source = source; }
-
-        @Override public SortedRun.Row next() throws IOException {
-            var row = source.next();
-            if (row != null) rows++;
-            return row;
-        }
-    }
-
-    /** Sequential block reads of an object come from one wider range read. */
-    private static final class ReadAhead implements SortedRun.Input {
-        private static final int WINDOW = 4 << 20;
-        private final SortedRun.Input source;
-        private byte[] window;
-        private long start = -1;
-
-        ReadAhead(SortedRun.Input source) { this.source = source; }
-
-        @Override public long size() throws IOException { return source.size(); }
-
-        @Override public ByteBuffer read(int length, long offset) throws IOException {
-            if (window == null || offset < start || offset + length > start + window.length) {
-                int wanted = (int) Math.min(Math.max(WINDOW, length), size() - offset);
-                var data = source.read(wanted, offset);
-                window = new byte[data.remaining()];
-                data.get(window);
-                start = offset;
-            }
-            return ByteBuffer.wrap(java.util.Arrays.copyOfRange(window, (int) (offset - start), (int) (offset - start) + length));
-        }
-
-        @Override public void close() throws IOException { source.close(); }
     }
 
     private void checkpoint(LayoutReader layouts, Shard shard) throws IOException {

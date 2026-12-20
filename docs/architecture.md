@@ -126,7 +126,11 @@ without scanning row fingerprints. These counters do not measure physical NFS op
 
 ## Maintenance
 
-Each round acquires a shard lease and runs bounded tasks until no work remains or its runtime limit is reached:
+Each round acquires a shard lease and runs tasks until no work remains or its runtime limit is reached.
+The scheduler publishes one complete task at a time. The [Lambda execution mode](lambda.md)
+dispatches flush I/O and independent, half-open key ranges of a lower to remote workers.
+The workers have no metadata connection. An unavailable worker fails its task after bounded retries.
+The scheduler preserves the existing transaction and event formats.
 
 | Task | Behavior |
 | --- | --- |
@@ -138,9 +142,24 @@ Each round acquires a shard lease and runs bounded tasks until no work remains o
 
 Flush bounds input bytes and concurrent reads. Lower bounds selected L0 bytes; overlapping L1 input is additional and can grow with the index. Outputs split only between keys, retaining every version and tombstone. A single key can exceed `sst_bytes`. L1 runs remain disjoint; separate flushes may produce overlapping L0 runs.
 
-The lease is renewed during execution, and each publication checks its token. A worker that loses the lease cannot publish. Outputs become visible only through a successful publication; failed rounds may leave unreferenced files.
+Lower chooses the oldest L0 files first. The target `maintenance.lower_batch_bytes` defaults to
+`lower_max_input_bytes`. Setting a smaller positive target enables one batch of lookahead. The
+second batch may join only when its key envelope lies inside the first, both envelopes touch
+the same L1 files, those L1 files outweigh the combined L0 input, and the combined input fits
+the maximum. A single L0 larger than the maximum still makes progress alone. Selection never
+waits for more files to arrive. Allow memory for all open inputs, including L1 read buffers.
 
-Collection plans apply `retired_grace_ms > 5000 + query_max_ms + clock_skew_ms` and current-layout checks to recorded retirements. Missing retirement records are backfilled with the observation time. Orphans are reported but never eligible. Plans are diagnostic reports, not authorization to delete: Relive reclaims no files, objects, metadata or history.
+Each successful lower reports `selection` with the selected L0 IDs and sizes, each file's L1
+overlap count and bytes, the selected L1 IDs, total bytes per level and `joinedFiles` from the
+second batch. `gapBytes` counts selected L1 files in the envelope that overlap no individual
+L0 file, measured in bytes. Look up each L0 ID in the original flush event for its inclusive
+key bounds. The maintenance report keeps raw keys out of logs.
+
+The lease is renewed during execution, and each publication checks its token. A worker that loses the lease cannot publish. Outputs become visible only through a successful publication; failed rounds may leave unreferenced files. Remote workers reserve output IDs before writing them.
+
+Collection plans apply `retired_grace_ms > 5000 + query_max_ms + clock_skew_ms` and
+current-layout checks to recorded retirements. Missing retirement records are
+backfilled with the observation time. Untracked orphans are reported and retained.
 
 ## Operational limits
 

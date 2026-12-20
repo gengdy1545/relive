@@ -67,6 +67,7 @@ scripts/run_maintenance.py --jar compactor/build/relive-compactor.jar --config c
   --interval 30 --timeout 900 --memory-mb 2048 --log maintenance.jsonl
 ```
 
+Use [Lambda workers](docs/lambda.md) to run flushes and range merges outside the scheduler.
 Maintenance never deletes files or objects; a collection plan only reports. See [architecture](docs/architecture.md#maintenance).
 
 ## Test

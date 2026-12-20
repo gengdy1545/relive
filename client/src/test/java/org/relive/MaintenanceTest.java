@@ -171,6 +171,68 @@ public class MaintenanceTest {
         for (var run : runs) assertNotNull(objects.objects.get(ReliveClient.objectName(storageId(), run.id())));
     }
 
+    private static Layout.Run file(int level, long size, String lower, String upper) {
+        return new Layout.Run(UUID.randomUUID(), level, size, 1, lower, upper, 0, 1);
+    }
+
+    @Test public void onlyJoinContainedBatchesThatWouldRewriteTheSameLargeInputs() {
+        var older = List.of(file(1, 500, "10", "30"), file(1, 500, "60", "90"));
+        var first = file(0, 100, "10", "90");
+        var second = file(0, 95, "25", "70");
+        var queue = List.of(first, second, file(0, 90, "30", "60"));
+        var chosen = Maintenance.select(queue, older, 100, 195);
+        assertEquals(queue.subList(0, 2), chosen.level0());
+        assertEquals(older, chosen.level1());
+        assertEquals(1, chosen.inputs().joinedFiles());
+        assertEquals(195, chosen.inputs().level0Bytes());
+        assertEquals(1000, chosen.inputs().level1Bytes());
+        assertEquals(1000, chosen.inputs().level0().get(1).overlappingBytes());
+        for (long cap : List.of(100L, 194L))
+            assertEquals(List.of(first), Maintenance.select(queue, older, 100, cap).level0());
+        for (var other : List.of(file(0, 95, "09", "70"), file(0, 95, "20", "50")))
+            assertEquals(List.of(first), Maintenance.select(List.of(first, other), older, 100, 200).level0());
+        assertEquals(1, Maintenance.select(queue, List.of(file(1, 10, "30", "60")), 100, 200).level0().size());
+        assertEquals(1, Maintenance.select(queue, older, 10, 20).level0().size());
+        var gap = Maintenance.select(List.of(file(0, 1, "05", "09"), file(0, 1, "91", "99")), older, 2, 2);
+        assertEquals(1000, gap.inputs().gapBytes());
+    }
+
+    @Test public void joiningOverlappingBatchesPreservesSnapshotsAndWritesFewerBytes() throws Exception {
+        long separate = lowerRepeatedRange(false);
+        initialize(); // Fresh catalog, storage ID and object store for the same deterministic history.
+        long together = lowerRepeatedRange(true);
+        assertTrue(together + " >= " + separate, together < separate);
+    }
+
+    private long lowerRepeatedRange(boolean join) throws Exception {
+        var settings = settings(1, 1 << 16, 1);
+        var config = config(settings);
+        var random = new Random(71);
+        var expected = write(1, 180, 0, random, config);
+        round(settings);
+        for (int i = 0; i < 2; i++) {
+            var later = write(1, 12, 180 + 12 * i, random, config);
+            later.forEach((key, versions) -> expected.computeIfAbsent(key, k -> new TreeMap<>()).putAll(versions));
+            var flush = Maintenance.runOnce(config,
+                    new Maintenance.Options(List.of(), temporary.getRoot().toPath(), true, false, false),
+                    store, objects).get(0);
+            assertNull(flush.failure());
+        }
+        var runs = layout().level0();
+        assertEquals(2, runs.size());
+        long target = runs.stream().mapToLong(Layout.Run::bytes).max().orElseThrow();
+        var limits = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                1, 1L << 40, join ? 2 * target : target, 1 << 16, 1_000_000, 60_000, 60_000, 0, target);
+        var tasks = round(limits).tasks();
+        assertEquals(join ? 1 : 2, tasks.size());
+        assertEquals(join ? 1 : 0, tasks.get(0).selection().joinedFiles());
+        assertTrue(layout().level0().isEmpty());
+        verify(config, expected, 204);
+        assertEquals(expected.values().stream().mapToLong(TreeMap::size).sum(),
+                layout().level1().stream().mapToLong(Layout.Run::rows).sum());
+        return tasks.stream().mapToLong(Maintenance.Task::outputBytes).sum();
+    }
+
     @Test public void aLoweringBatchIsBoundedByItsLevel0BytesSoLevel1IsRewrittenOncePerBatch() throws Exception {
         var settings = settings(1, 1 << 16, 1);
         var config = config(settings);
@@ -664,5 +726,91 @@ public class MaintenanceTest {
         assertEquals(0, layout.level0().size());
         assertFalse(Maintenance.runOnce(config, Maintenance.Options.all(temporary.getRoot().toPath()), store, objects).get(0).leased());
         verify(config, expected, 60);
+    }
+
+    private Maintenance.ShardReport distributed(ReliveClientConfig.Maintenance settings,
+                                                MaintenanceDispatch.Transport transport, int attempts) throws IOException {
+        return Maintenance.runOnce(config(settings), Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects, new MaintenanceDispatch(transport, 1, 4, attempts)).get(0);
+    }
+
+    private String worker(String request, long remaining) throws IOException {
+        var root = temporary.getRoot().toPath();
+        return MaintenanceDispatch.runWorker(Protocol.decode(request, MaintenanceDispatch.Work.class),
+                root, root, objects, remaining);
+    }
+
+    @Test public void parallelRangesRetryOnlyLostReplyAndPublishOnce() throws Exception {
+        var limits = settings(1, 80_000, 1);
+        var config = config(limits);
+        var expected = write(2, 110, 0, new Random(220), config);
+        var first = distributed(limits, this::worker, 1);
+        assertNull(first.failure());
+        assertTrue(first.level1().runs() > 2);
+        var next = write(2, 42, 110, new Random(221), config);
+        next.forEach((key, versions) -> expected.computeIfAbsent(key, k -> new TreeMap<>()).putAll(versions));
+        var before = store.generation(shard);
+        var seen = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+        var together = new java.util.concurrent.CountDownLatch(2);
+        var lost = new java.util.concurrent.atomic.AtomicBoolean();
+        store.inject(LayoutEvent.Lower.class, MemoryMetaStore.Fault.UNKNOWN_APPLIED);
+        var second = distributed(limits, (request, time) -> {
+            var work = Protocol.decode(request, MaintenanceDispatch.Work.class);
+            if (work.flush()) return worker(request, time);
+            seen.merge(work.digest(), 1, Integer::sum);
+            together.countDown();
+            try { assertTrue(together.await(5, java.util.concurrent.TimeUnit.SECONDS)); }
+            catch (InterruptedException e) { throw new IOException(e); }
+            String response = worker(request, time);
+            if (lost.compareAndSet(false, true)) throw new IOException("response lost after upload");
+            return response;
+        }, 2);
+        assertNull(second.failure());
+        assertTrue(seen.size() >= 2);
+        assertEquals(seen.size() + 1, seen.values().stream().mapToInt(v -> v).sum());
+        assertEquals(1, store.events(shard, before, store.generation(shard)).stream()
+                .filter(LayoutEvent.Lower.class::isInstance).count());
+        assertEquals(0, second.level0().runs());
+        verify(config, expected, 152);
+    }
+
+    @Test public void failedOrMisroutedWorkerCannotRetireAnyInput() throws Exception {
+        var limits = settings(1, 80_000, 1);
+        var expected = write(1, 105, 0, new Random(823), config(limits));
+        round(settings(1, 80_000, 100));
+        var before = layout();
+        assertTrue(before.level0().size() > 1);
+        var history = store.retirements(shard);
+        var failed = distributed(limits, (request, time) -> {
+            if (Protocol.decode(request, MaintenanceDispatch.Work.class).lower() != null)
+                throw new IOException("injected worker failure");
+            return worker(request, time);
+        }, 1);
+        assertTrue(failed.failure(), failed.failure().contains("injected worker failure"));
+        assertEquals(before, layout());
+        assertEquals(history, store.retirements(shard));
+        var corrupt = distributed(limits, (request, time) -> {
+            var response = Protocol.decode(worker(request, time), MaintenanceDispatch.Result.class);
+            return Protocol.JSON.toJson(new MaintenanceDispatch.Result("wrong", response.outputs(), response.phases()));
+        }, 1);
+        assertTrue(corrupt.failure(), corrupt.failure().contains("Mismatched"));
+        assertEquals(before, layout());
+        assertNull(distributed(limits, this::worker, 1).failure());
+        verify(config(limits), expected, 105);
+    }
+
+    @Test public void expiredRemoteOwnerCannotCommitEvenAfterAllOutputsAreReady() throws Exception {
+        var limits = settings(1, 80_000, 1);
+        write(1, 20, 0, new Random(240), config(limits));
+        var before = layout();
+        var failed = distributed(limits, (request, time) -> {
+            String response = worker(request, time);
+            store.advance(1_000_000);
+            assertTrue(store.acquire(shard, "new-maintainer", 60_000).isPresent());
+            return response;
+        }, 1);
+        assertTrue(failed.failure(), failed.failure().contains("lease"));
+        assertEquals(before, layout());
+        assertTrue(store.retirements(shard).isEmpty());
     }
 }

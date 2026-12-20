@@ -143,7 +143,17 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
     public record Maintenance(int flushMinSegments, long flushMinBytes, long flushMaxWaitMillis, long flushMaxInputBytes,
                               int flushConcurrency, long flushReadBytes,
                               int lowerMinRuns, long lowerMinBytes, long lowerMaxInputBytes, long sstBytes,
-                              int checkpointEvents, long maxRuntimeMillis, long leaseMillis, long staleSegmentMillis) {
+                              int checkpointEvents, long maxRuntimeMillis, long leaseMillis, long staleSegmentMillis,
+                              long lowerBatchBytes) {
+        public Maintenance(int flushMinSegments, long flushMinBytes, long flushMaxWaitMillis, long flushMaxInputBytes,
+                           int flushConcurrency, long flushReadBytes, int lowerMinRuns, long lowerMinBytes,
+                           long lowerMaxInputBytes, long sstBytes, int checkpointEvents, long maxRuntimeMillis,
+                           long leaseMillis, long staleSegmentMillis) {
+            this(flushMinSegments, flushMinBytes, flushMaxWaitMillis, flushMaxInputBytes, flushConcurrency, flushReadBytes,
+                    lowerMinRuns, lowerMinBytes, lowerMaxInputBytes, sstBytes, checkpointEvents, maxRuntimeMillis,
+                    leaseMillis, staleSegmentMillis, lowerMaxInputBytes);
+        }
+
         public static final Maintenance DEFAULTS = new Maintenance(4, 64 * MIB, 60_000, 64 * MIB, 4, 64 * MIB,
                 4, 256 * MIB, 512 * MIB, 64 * MIB, 256, 600_000, 60_000, 3_600_000);
 
@@ -151,6 +161,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
             if (flushMinSegments < 1 || flushMinBytes < 1 || flushMaxWaitMillis < 0 || flushMaxInputBytes < 1
                     || flushConcurrency < 1 || flushConcurrency > 64 || flushReadBytes < MIB
                     || flushReadBytes > Integer.MAX_VALUE
+                    || lowerBatchBytes < 1 || lowerBatchBytes > lowerMaxInputBytes
                     || lowerMinRuns < 1 || lowerMinBytes < 1 || lowerMaxInputBytes < 1 || sstBytes < 1 << 16
                     || checkpointEvents < 1 || maxRuntimeMillis < 1_000 || leaseMillis < 1_000
                     || staleSegmentMillis < 0)
@@ -259,17 +270,18 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
         if (!root.containsKey("maintenance")) return Maintenance.DEFAULTS;
         var values = settings(root.get("maintenance"), Set.of("flush_min_segments", "flush_min_bytes", "flush_max_wait_ms",
                 "flush_max_input_bytes", "flush_concurrency", "flush_read_bytes", "lower_min_runs", "lower_min_bytes",
-                "lower_max_input_bytes", "sst_bytes", "checkpoint_events", "max_runtime_ms", "lease_ms", "stale_segment_ms"));
+                "lower_max_input_bytes", "lower_batch_bytes", "sst_bytes", "checkpoint_events", "max_runtime_ms", "lease_ms", "stale_segment_ms"));
         var defaults = Maintenance.DEFAULTS;
+        long limit = number(values, "lower_max_input_bytes", defaults.lowerMaxInputBytes());
         return new Maintenance(integer(values, "flush_min_segments", defaults.flushMinSegments()),
                 number(values, "flush_min_bytes", defaults.flushMinBytes()), number(values, "flush_max_wait_ms", defaults.flushMaxWaitMillis()),
                 number(values, "flush_max_input_bytes", defaults.flushMaxInputBytes()),
                 integer(values, "flush_concurrency", defaults.flushConcurrency()),
                 number(values, "flush_read_bytes", defaults.flushReadBytes()), integer(values, "lower_min_runs", defaults.lowerMinRuns()),
-                number(values, "lower_min_bytes", defaults.lowerMinBytes()), number(values, "lower_max_input_bytes", defaults.lowerMaxInputBytes()),
+                number(values, "lower_min_bytes", defaults.lowerMinBytes()), limit,
                 number(values, "sst_bytes", defaults.sstBytes()), integer(values, "checkpoint_events", defaults.checkpointEvents()),
                 number(values, "max_runtime_ms", defaults.maxRuntimeMillis()), number(values, "lease_ms", defaults.leaseMillis()),
-                number(values, "stale_segment_ms", defaults.staleSegmentMillis()));
+                number(values, "stale_segment_ms", defaults.staleSegmentMillis()), number(values, "lower_batch_bytes", limit));
     }
 
     private static Reads reads(Map<?, ?> root) {
