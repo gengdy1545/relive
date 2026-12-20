@@ -67,6 +67,29 @@ A complete record reaching `segment_rows` or `segment_bytes` triggers rotation. 
 
 Defaults and limits live in [client.yaml](../config/client.yaml). `prepare_timeout_ms` covers preparation and eligibility waiting and must exceed 6,200 ms. The byte threshold allows one complete record of overrun while keeping the file within the maintenance reader's 1,073,741,823-byte limit.
 
+### Optional asynchronous writes
+
+`new AsyncWriter(clients, shard, 8)` borrows distinct writable clients for one shard of the same
+index. Reserve their writes for this queue and close the queue before closing the clients.
+Each client has one worker. An idle worker takes the largest available FIFO prefix of whole
+requests with disjoint keys, up to the chosen row limit (1–64) and 64 KiB of encoded payload.
+It never waits to fill a batch. Use `group_commit.max_wait_us: 0` to avoid an additional wait
+inside the client. A larger valid caller request goes in one call by itself.
+
+`submit(write)` can block before admission. The queue counts waiting and executing work together,
+up to 64 input rows and one record's encoded row budget. A single larger request can enter an
+empty queue within the normal record limits. Bound upstream producers separately. Requests that
+share a key run in admission order. A busy key at the head can delay later requests. Other keys
+can complete out of order. Callers still coordinate transaction boundaries and wait for every
+required write before issuing a snapshot read.
+
+The returned `CompletionStage<Protocol.Ack>` reports the caller's own row count after the
+combined write succeeds. Keep inline callbacks nonblocking. Cancelling a dependent future
+leaves the write in place. A worker failure stops admission, fails unsent requests and reports
+the shared failure to that group. Other executing groups keep their actual outcomes. The queue
+never retries. Close drains the workers and reports any failure. This path uses the ordinary
+force, segment rotation and reader visibility rules.
+
 ## Read
 
 Every read includes writes acknowledged before the call when selecting versions at its requested timestamp. Concurrent writes may be visible. The reader selects one complete layout no older than **5,000 ms**, then samples the tails of its growing candidates after the call began.

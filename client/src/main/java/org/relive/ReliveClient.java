@@ -327,13 +327,7 @@ public final class ReliveClient implements AutoCloseable {
         Objects.requireNonNull(request, "Missing write");
         // Encoding uses only this request's memory and runs before the writer's queue.
         long started = System.nanoTime();
-        var rows = new TreeMap<SortedRun.Row, SortedRun.Row>();
-        for (var mutation : request.rows()) {
-            var row = new SortedRun.Row(mutation.key(), mutation.ts(), mutation.value());
-            var previous = rows.putIfAbsent(row, row);
-            if (previous != null && !Objects.equals(previous.value(), row.value()))
-                throw new Conflict("One write gives different values for a version");
-        }
+        var rows = orderedRows(request);
         var encoded = SegmentFormat.rows(rows.values(), config.maxRecordBytes());
         long minTs = rows.values().stream().mapToLong(SortedRun.Row::ts).min().orElseThrow();
         long maxTs = rows.values().stream().mapToLong(SortedRun.Row::ts).max().orElseThrow();
@@ -343,6 +337,27 @@ public final class ReliveClient implements AutoCloseable {
         metrics.writes.increment();
         metrics.writtenRows.add(request.rows().size());
         return new Protocol.Ack(request.rows().size());
+    }
+
+    static TreeMap<SortedRun.Row, SortedRun.Row> orderedRows(Protocol.Write request) {
+        var rows = new TreeMap<SortedRun.Row, SortedRun.Row>();
+        for (var mutation : request.rows()) {
+            var row = new SortedRun.Row(mutation.key(), mutation.ts(), mutation.value());
+            var previous = rows.putIfAbsent(row, row);
+            if (previous != null && !Objects.equals(previous.value(), row.value()))
+                throw new Conflict("One write gives different values for a version");
+        }
+        return rows;
+    }
+
+    /** Validate borrowed clients before starting any asynchronous workers. */
+    int writerLimit(String id, ReliveClient first) throws IOException {
+        if (closed || readOnly) throw new IOException("No writable client");
+        if (!storageId.equals(first.storageId) || !directory.equals(first.directory)
+                || !Objects.equals(layoutLocation, first.layoutLocation) || !shard(id).equals(first.shard(id))
+                || config.maxRecordBytes() != first.config.maxRecordBytes())
+            throw new IllegalArgumentException("Writers must share one index, shard and record limit");
+        return config.maxRecordBytes();
     }
 
     /** The identity is stable for this open client and shard, and excludes host and mount details. */
