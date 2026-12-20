@@ -10,6 +10,24 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class ReliveClientConfigTest {
+    @Test public void groupCommitIsOptInAndBounded() throws Exception {
+        var example = Path.of("../config/client.yaml");
+        assertEquals(new ReliveClientConfig.GroupCommit(0, 4), ReliveClientConfig.load(example).groupCommit());
+        var temp = java.nio.file.Files.createTempFile("group-commit", ".yaml");
+        try {
+            var base = java.nio.file.Files.readString(example) + "\ngroup_commit: ";
+            java.nio.file.Files.writeString(temp, base + "{max_wait_us: 1000, target_requests: 3}\n");
+            assertEquals(new ReliveClientConfig.GroupCommit(1000, 3), ReliveClientConfig.load(temp).groupCommit());
+            for (String invalid : List.of("max_wait_us: -1", "max_wait_us: 100001", "max_wait_ms: 1",
+                    "target_requests: 1", "target_requests: 10001", "max_wait_us: 0.5")) {
+                java.nio.file.Files.writeString(temp, base + "{" + invalid + "}\n");
+                assertThrows(IOException.class, () -> ReliveClientConfig.load(temp));
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(temp);
+        }
+    }
+
     @Test public void exampleAndMountPolicies() throws Exception {
         var config = ReliveClientConfig.load(Path.of("../config/client.yaml"));
         assertEquals(List.of("default"), config.shards());

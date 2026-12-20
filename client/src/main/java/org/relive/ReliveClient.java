@@ -346,7 +346,7 @@ public final class ReliveClient implements AutoCloseable {
         var registration = config.reads().adaptive() ? new SegmentWriter.Registration(storageId, shard.index(), shard.id(), owner) : null;
         return writers.computeIfAbsent(shard, ignored -> new ShardWriter(directory, layout, owner, registration,
                 config.segmentBytes(), config.segmentRows(), config.maxRecordBytes(), config.prepareTimeoutMillis(),
-                IoExecutor.PREPARATION, background, metrics));
+                IoExecutor.PREPARATION, background, metrics, config.groupCommit()));
     }
 
     private LayoutReader layouts(Shard shard) {

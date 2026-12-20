@@ -51,6 +51,44 @@ public class WriteGroupTest {
 
     private static String key(int number) { return String.format(java.util.Locale.ROOT, "%08x", number); }
 
+    @Test(timeout = 25000) public void boundedWaitGroupsConcurrentRequestsAndDrainsASingleton() throws Exception {
+        var c = config(1 << 20, SegmentFormat.MAX_PAYLOAD_BYTES);
+        var grouped = new ReliveClientConfig(c.cfsRoot(), c.index(), c.shards(), c.metastore(), c.publicationAttempts(),
+                c.fileVisibilityTimeoutMillis(), c.maxRecordBytes(), c.segmentBytes(), c.segmentRows(), c.prepareTimeoutMillis(),
+                c.readCacheBytes(), c.readAheadBytes(), c.objectStore(), c.maintenance(), c.reads(),
+                new ReliveClientConfig.GroupCommit(100_000, 4));
+        try (var client = ReliveClient.openExisting(grouped, store)) {
+            client.write("a", write(0, 1));
+            var arrived = new java.util.concurrent.CyclicBarrier(4);
+            var results = new ArrayList<Future<Protocol.Ack>>();
+            var forcing = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            ForceChannel.beforeForce(client, "a", () -> {
+                forcing.countDown();
+                try { release.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { throw new IOException(e); }
+            });
+            try {
+                for (int i = 1; i <= 4; ++i) {
+                    var request = write(i * 32, 32);
+                    results.add(pool.submit(() -> {
+                        arrived.await(5, TimeUnit.SECONDS);
+                        return client.write("a", request);
+                    }));
+                }
+                assertTrue(forcing.await(5, TimeUnit.SECONDS));
+                for (var result : results) assertFalse(result.isDone());
+            } finally {
+                release.countDown();
+            }
+            for (var result : results) assertEquals(32, result.get(5, TimeUnit.SECONDS).rows());
+            assertEquals(1, submit(client, write(200, 1)).get(5, TimeUnit.SECONDS).rows());
+            var active = layout().segments().stream().filter(Layout.Segment::active).findFirst().orElseThrow();
+            assertEquals(List.of(1, 128, 1), records(file(active)));
+            assertEquals(130, read(client).size());
+        }
+    }
+
     /** A write of {@code rows} rows with consecutive keys from {@code first}, at timestamp 3. */
     private static Protocol.Write write(int first, int rows) {
         var mutations = new ArrayList<Protocol.Mutation>();

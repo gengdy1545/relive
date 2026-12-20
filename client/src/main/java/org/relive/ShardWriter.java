@@ -59,6 +59,8 @@ final class ShardWriter {
     private final SegmentWriter.Registration registration;
     private final long segmentBytes, segmentRows, prepareTimeoutNanos, readyWaitNanos;
     private final int maxRecordBytes;
+    private final int targetRequests;
+    private final long groupWaitNanos;
     private final Executor preparation, background;
     private final ClientMetrics metrics;
     private final ReentrantLock lock = new ReentrantLock(true);
@@ -97,7 +99,7 @@ final class ShardWriter {
      */
     ShardWriter(Path directory, LayoutReader layouts, String owner, SegmentWriter.Registration registration, long segmentBytes,
                 long segmentRows, int maxRecordBytes, long prepareTimeoutMillis, Executor preparation, Executor background,
-                ClientMetrics metrics) {
+                ClientMetrics metrics, ReliveClientConfig.GroupCommit groupCommit) {
         this.directory = directory;
         this.layouts = layouts;
         this.owner = owner;
@@ -105,6 +107,8 @@ final class ShardWriter {
         this.segmentBytes = segmentBytes;
         this.segmentRows = segmentRows;
         this.maxRecordBytes = Math.min(maxRecordBytes, SegmentFormat.MAX_PAYLOAD_BYTES);
+        this.groupWaitNanos = TimeUnit.MICROSECONDS.toNanos(groupCommit.maxWaitMicros());
+        this.targetRequests = groupCommit.targetRequests();
         this.prepareTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(prepareTimeoutMillis);
         this.readyWaitNanos = TimeUnit.MILLISECONDS.toNanos(MetaStore.READY_WAIT_MS);
         this.preparation = preparation;
@@ -161,12 +165,17 @@ final class ShardWriter {
 
     /** Writes records of queued writes, oldest first, until {@code own} has its outcome; then hands the role on. */
     private void lead(Pending own) {
+        boolean interrupted = false;
         lock.lock();
         try {
             while (true) {
                 List<Pending> group;
                 synchronized (queue) {
                     if (own.done) break;
+                    if (groupWaitNanos > 0 && !interrupted) {
+                        try { awaitGroup(); }
+                        catch (InterruptedException stopWaiting) { interrupted = true; }
+                    }
                     group = takeGroup();
                 }
                 write(group);
@@ -177,10 +186,27 @@ final class ShardWriter {
                 leading = false;
                 queue.notifyAll();
             }
+            // Interrupting a FileChannel write can close the channel. Finish the accepted write first.
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
-    /** Under {@link #queue}: the oldest queued writes that fit one record; the writer never waits for more to arrive. */
+    /** Under the queue monitor. A previous force or rotation may already have consumed the entire budget. */
+    private void awaitGroup() throws InterruptedException {
+        long first = queue.getFirst().asked;
+        while (queue.size() < targetRequests && queuedBytes + 4 < maxRecordBytes) {
+            long remaining = groupWaitNanos - (System.nanoTime() - first);
+            if (remaining <= 0) return;
+            int rows = 0;
+            for (var pending : queue) {
+                rows += pending.rows.count();
+                if (rows >= SegmentFormat.MAX_ROWS) return;
+            }
+            TimeUnit.NANOSECONDS.timedWait(queue, remaining);
+        }
+    }
+
+    /** Under {@link #queue}: the oldest queued writes that fit one record. */
     private List<Pending> takeGroup() {
         var group = new ArrayList<Pending>();
         long rows = 0, bytes = 4;

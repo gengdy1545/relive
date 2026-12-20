@@ -21,11 +21,30 @@ import java.util.Set;
 public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
                                  int publicationAttempts, int fileVisibilityTimeoutMillis, int maxRecordBytes,
                                  long segmentBytes, long segmentRows, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
-                                 ObjectStorage objectStore, Maintenance maintenance, Reads reads) {
+                                 ObjectStorage objectStore, Maintenance maintenance, Reads reads, GroupCommit groupCommit) {
     public static final long MIB = 1L << 20;
     public static final long DEFAULT_SEGMENT_ROWS = 1_200_000, DEFAULT_SEGMENT_BYTES = 256 * MIB;
     /** Minimum preparation budget beyond the mandatory READY wait. */
     static final long PREPARATION_ALLOWANCE_MS = 1000;
+
+    /** The target ends the optional wait. All queued requests that fit can still share a record. */
+    public record GroupCommit(int maxWaitMicros, int targetRequests) {
+        public static final GroupCommit DEFAULTS = new GroupCommit(0, 4);
+
+        public GroupCommit {
+            if (maxWaitMicros < 0 || maxWaitMicros > 100_000 || targetRequests < 2 || targetRequests > SegmentFormat.MAX_ROWS)
+                throw new IllegalArgumentException("group_commit requires max_wait_us 0..100000 and target_requests 2..10000");
+        }
+    }
+
+    /** Existing callers keep immediate grouping. */
+    public ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
+                              int publicationAttempts, int fileVisibilityTimeoutMillis, int maxRecordBytes,
+                              long segmentBytes, long segmentRows, int prepareTimeoutMillis, long readCacheBytes, int readAheadBytes,
+                              ObjectStorage objectStore, Maintenance maintenance, Reads reads) {
+        this(cfsRoot, index, shards, metastore, publicationAttempts, fileVisibilityTimeoutMillis, maxRecordBytes, segmentBytes,
+                segmentRows, prepareTimeoutMillis, readCacheBytes, readAheadBytes, objectStore, maintenance, reads, GroupCommit.DEFAULTS);
+    }
 
     /** Every setting but {@code reads}, which takes its defaults. */
     public ReliveClientConfig(Path cfsRoot, String index, List<String> shards, Database metastore,
@@ -73,6 +92,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
     }
 
     public ReliveClientConfig {
+        if (groupCommit == null) throw new IllegalArgumentException("Missing group commit settings");
         cfsRoot = cfsRoot.toAbsolutePath().normalize();
         MetaStore.identifier(index);
         shards = MetaStore.routing(shards);
@@ -171,7 +191,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
             var root = settings(new Yaml(new SafeConstructor(options)).load(reader), Set.of(
                     "cfs_root", "index", "shards", "metastore", "publication_attempts", "file_visibility_timeout_ms",
                     "max_record_bytes", "segment_bytes", "segment_rows", "prepare_timeout_ms", "read_cache_bytes", "read_ahead_bytes",
-                    "object_store", "maintenance", "reads"));
+                    "object_store", "maintenance", "reads", "group_commit"));
             var database = settings(root.get("metastore"), Set.of("backend", "table", "namespace", "endpoint", "region",
                     "access_key_env", "secret_key_env", "session_token_env", "request_timeout_ms", "retries"));
             String endpoint = optionalString(database, "endpoint");
@@ -188,7 +208,7 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
                     integer(root, "max_record_bytes", SegmentFormat.MAX_PAYLOAD_BYTES), number(root, "segment_bytes", DEFAULT_SEGMENT_BYTES),
                     number(root, "segment_rows", DEFAULT_SEGMENT_ROWS),
                     integer(root, "prepare_timeout_ms", 30_000), number(root, "read_cache_bytes", 512 * MIB),
-                    integer(root, "read_ahead_bytes", 256 * 1024), objectStorage(root), maintenance(root), reads(root));
+                    integer(root, "read_ahead_bytes", 256 * 1024), objectStorage(root), maintenance(root), reads(root), groupCommit(root));
         } catch (RuntimeException invalid) {
             throw new IOException("Invalid embedded Relive configuration: " + invalid.getMessage(), invalid);
         }
@@ -262,6 +282,14 @@ public record ReliveClientConfig(Path cfsRoot, String index, List<String> shards
                 number(values, "retired_grace_ms", defaults.retiredGraceMillis()),
                 number(values, "clock_skew_ms", defaults.clockSkewMillis()),
                 number(values, "layout_cache_bytes", defaults.layoutCacheBytes()));
+    }
+
+    private static GroupCommit groupCommit(Map<?, ?> root) {
+        var defaults = GroupCommit.DEFAULTS;
+        if (!root.containsKey("group_commit")) return defaults;
+        var values = settings(root.get("group_commit"), Set.of("max_wait_us", "target_requests"));
+        return new GroupCommit(integer(values, "max_wait_us", defaults.maxWaitMicros()),
+                integer(values, "target_requests", defaults.targetRequests()));
     }
 
     private static long number(Map<?, ?> settings, String key, long fallback) {

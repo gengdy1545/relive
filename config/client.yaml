@@ -13,6 +13,10 @@ segment_bytes: 268435456
 # Total wait for creating/registering a spare and its 5200 ms post-confirmation wait before activation.
 # Must exceed 6200 ms, leaving more than 1000 ms for preparation; the first segment also waits.
 prepare_timeout_ms: 30000
+# Optional per-shard grouping. Zero skips the wait. The target ends waiting and never caps a group.
+# group_commit:
+#   max_wait_us: 0
+#   target_requests: 4
 # Shared by every client in a process (the largest value among them): open files, decoded segment prefixes and
 # SST blocks. Query pins can exceed the budget.
 read_cache_bytes: 536870912

@@ -40,6 +40,13 @@ Publication conditionally advances the head and inserts the event and its unique
 
 Each client has one active segment and one prepared spare per writable shard. Concurrent requests queue behind a single writer. The writer groups whole requests into one record, writes it and forces it before starting another record. A record holds at most 10,000 rows and `max_record_bytes` of payload. The queue is also bounded by `max_record_bytes` of encoded rows beyond the record being written.
 
+With the default `group_commit.max_wait_us: 0` the writer takes queued requests immediately. A positive
+budget gives concurrent writers time to join the next force. It is measured from the head request's
+arrival, including queueing behind a previous force. The writer stops waiting when the budget expires,
+the record fills, or the queue reaches `group_commit.target_requests` (default 4). It then takes the
+whole FIFO prefix that fits. A sparse stream can pay the full wait and the scheduler may wake late.
+The setting controls only the deliberate wait, with no change to the storage format.
+
 After a successful force, the writer publishes its durable end to readers in the same process and acknowledges every request in the record. A failed append or force retires the segment without advancing that end. The record's requests share an unknown outcome; previously acknowledged records remain valid. A failure before appending writes nothing. Retrying the same values is safe.
 
 Opening a writable client starts spare preparation for every shard. Preparation creates and forces the segment and directory, then registers READY. Activation waits **5,200 ms after confirmation**, measured on the writer's monotonic clock. Wall-clock event timestamps do not establish eligibility. The first write also waits; `openReader` creates no writers and rejects writes.
