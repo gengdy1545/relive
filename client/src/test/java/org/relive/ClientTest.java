@@ -310,9 +310,19 @@ public class ClientTest {
     @Test public void consecutiveRotationsWaitForMissingSparesAndKeepEveryRow() throws Exception {
         var small = config(64 * 1024);
         ReliveClient.initialize(small, store);
-        store.delay(LayoutEvent.Ready.class, 200);
         var keys = new ArrayList<String>();
         try (var writer = ReliveClient.openExisting(small, store)) {
+            TestBounds.await("the initial segment", () -> count(Layout.State.READY) == 1);
+            // Hold the first spare until rotation needs it, regardless of local write speed.
+            store.beforeAppend = (target, event) -> {
+                if (!target.equals(shard) || !(event instanceof LayoutEvent.Ready)) return;
+                store.beforeAppend = null;
+                try {
+                    TestBounds.await("rotation waiting for its spare", () -> writer.stats().spareWaitsInFlight() > 0);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            };
             keys.addAll(writeUntilRotated(writer, 0, 6));
             var stats = writer.stats();
             assertTrue(stats.toString(), stats.spareWaitsInFlight() > 0);
