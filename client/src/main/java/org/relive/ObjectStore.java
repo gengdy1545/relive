@@ -11,5 +11,8 @@ interface ObjectStore extends AutoCloseable {
     /** Opens an object of known length for range reads. */
     SortedRun.Input open(String key, long bytes) throws IOException;
 
+    /** Idempotent removal by a fenced, explicitly enabled collector only. */
+    default void delete(String key) throws IOException { throw new IOException("Delete unsupported"); }
+
     @Override void close();
 }

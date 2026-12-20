@@ -14,7 +14,7 @@ import java.util.List;
 /**
  * Runs one maintenance round and exits, so a scheduler on short-lived compute can start it. Clients never run it.
  * Prints one JSON report per shard; any shard failure makes the process exit with status 1. {@code --plan-collection}
- * only reports.
+ * only reports. A separate, explicit --collect round can reclaim expired files.
  */
 public final class Compactor {
     private Compactor() {}
@@ -27,12 +27,14 @@ public final class Compactor {
         String function = null;
         long rangeBytes = 1L << 30;
         int parallelism = 4, attempts = 3;
+        boolean collect = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--lambda" -> function = argument(args, ++i);
                 case "--range-bytes" -> rangeBytes = Long.parseLong(argument(args, ++i));
                 case "--parallelism" -> parallelism = Integer.parseInt(argument(args, ++i));
                 case "--attempts" -> attempts = Integer.parseInt(argument(args, ++i));
+                case "--collect" -> collect = true;
                 case "--shard" -> shards.add(argument(args, ++i));
                 case "--temporary" -> temporary = Path.of(argument(args, ++i));
                 case "--no-flush" -> flush = false;
@@ -48,8 +50,10 @@ public final class Compactor {
         if (config == null) usage();
         if (temporary == null) temporary = Path.of(System.getProperty("java.io.tmpdir"));
         Files.createDirectories(temporary);
+        if (collect && (function != null || plan || shards.size() != 1)) usage();
         var settings = ReliveClientConfig.load(Path.of(config));
-        var options = new Maintenance.Options(shards, temporary, flush, lower, checkpoint, plan);
+        var options = new Maintenance.Options(shards, temporary, !collect && flush, !collect && lower,
+                !collect && checkpoint, plan, collect);
         List<Maintenance.ShardReport> reports;
         if (function == null) {
             reports = Maintenance.runOnce(settings, options);
@@ -78,6 +82,6 @@ public final class Compactor {
     private static void usage() {
         throw new IllegalArgumentException(
                 "Usage: java -jar relive-compactor.jar CONFIG [--shard ID]... [--temporary DIR] [--no-flush] [--no-lower] [--no-checkpoint] [--plan-collection] "
-                        + "[--lambda NAME --parallelism N --range-bytes BYTES --attempts N]");
+                        + "[--lambda NAME --parallelism N --range-bytes BYTES --attempts N] or CONFIG --shard ID --collect");
     }
 }

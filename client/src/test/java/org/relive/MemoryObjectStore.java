@@ -31,5 +31,7 @@ class MemoryObjectStore implements ObjectStore {
         };
     }
 
+    @Override public void delete(String key) { objects.remove(key); }
+
     @Override public void close() {}
 }

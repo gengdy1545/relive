@@ -25,11 +25,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class Maintenance {
     /**
-     * Reclaims nothing: replaced and unreferenced files stay for readers. {@code plan} reports which of them a
-     * collector could delete and why, recording retirements that publishers left out; it deletes nothing.
+     * {@code plan} reports eligible files and records missing retirements without deleting files.
+     * Only an exclusive, single-shard {@code collect} round can reclaim files.
      */
-    public record Options(List<String> shards, Path temporary, boolean flush, boolean lower, boolean checkpoint, boolean plan) {
-        public Options { shards = List.copyOf(shards); }
+    public record Options(List<String> shards, Path temporary, boolean flush, boolean lower, boolean checkpoint, boolean plan,
+                          boolean collect) {
+        public Options(List<String> shards, Path temporary, boolean flush, boolean lower, boolean checkpoint, boolean plan) {
+            this(shards, temporary, flush, lower, checkpoint, plan, false);
+        }
+        public Options {
+            shards = List.copyOf(shards);
+            if (collect && (flush || lower || checkpoint || plan || shards.size() != 1))
+                throw new IllegalArgumentException("Collection requires one shard and an exclusive collection round");
+        }
         public Options(List<String> shards, Path temporary, boolean flush, boolean lower, boolean checkpoint) {
             this(shards, temporary, flush, lower, checkpoint, false);
         }
@@ -162,6 +170,20 @@ public final class Maintenance {
                 }
                 if (options.checkpoint()) checkpoint(layouts, shard);
                 if (options.plan()) collection = plan(layouts, shard, storageId);
+                if (options.collect()) {
+                    long started = System.nanoTime();
+                    // Repair missing retirements first. Backfilled retirements get a new, full grace period.
+                    plan(layouts, shard, storageId);
+                    var gc = MaintenanceGc.collect(config.cfsRoot().resolve(storageId.toString()), storageId, metadata,
+                            objects, held.lease, layouts.fresh(), System.currentTimeMillis(), config.reads().retiredGraceMillis(),
+                            config.reads().clockSkewMillis(), () -> {
+                                held.require();
+                                if (System.nanoTime() >= deadline) throw new IOException("Collection deadline reached");
+                            });
+                    tasks.add(task("collect", "completed", 0, 0, List.of(), started,
+                            Map.of("retired", gc.retired(), "abandoned", gc.abandoned(),
+                                    "protected_attempts", gc.protectedAttempts()), null));
+                }
             }
             var done = report(shard, true, layouts.fresh(), tasks, null);
             return collection == null ? done : withCollection(done, collection);

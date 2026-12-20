@@ -114,5 +114,10 @@ final class S3ObjectStore implements ObjectStore {
         };
     }
 
+    @Override public void delete(String name) throws IOException {
+        try { client.deleteObject(r -> r.bucket(bucket).key(key(name))); }
+        catch (SdkException error) { throw new IOException("Cannot delete retired object " + name, error); }
+    }
+
     @Override public void close() { client.close(); }
 }

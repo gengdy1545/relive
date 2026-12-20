@@ -772,6 +772,27 @@ public class MaintenanceTest {
                 .filter(LayoutEvent.Lower.class::isInstance).count());
         assertEquals(0, second.level0().runs());
         verify(config, expected, 152);
+        var live = layout();
+        var lease = store.acquire(shard, "gc", 60_000).orElseThrow();
+        long now = System.currentTimeMillis();
+        var early = MaintenanceGc.collect(storage(), storageId(), store, objects, lease, live, now, 900_000, 5000, () -> {});
+        assertEquals(0, early.retired());
+        assertTrue(early.protectedAttempts() > 0);
+        // Simulate a crash before confirmation of a committed file. Its ticket must not authorize deletion.
+        var keep = live.level1().get(0);
+        var journal = storage().resolve(".maintenance-a");
+        java.nio.file.Files.createFile(journal.resolve("pending.1." + UUID.randomUUID() + ".1." + keep.id()));
+        var unknown = java.nio.file.Files.createFile(storage().resolve(UUID.randomUUID() + ".sst"));
+        long late = now + 4_000_000;
+        var gc = MaintenanceGc.collect(storage(), storageId(), store, objects, lease, live, late, 900_000, 5000, () -> {});
+        assertTrue(gc.retired() > 0);
+        assertTrue(gc.abandoned() > 0);
+        assertTrue(java.nio.file.Files.exists(unknown));
+        assertEquals(live.level1().size(), objects.objects.size());
+        assertEquals(new MaintenanceGc.Counts(0, 0, 0),
+                MaintenanceGc.collect(storage(), storageId(), store, objects, lease, live, late, 900_000, 5000, () -> {}));
+        store.release(lease);
+        verify(config, expected, 152);
     }
 
     @Test public void failedOrMisroutedWorkerCannotRetireAnyInput() throws Exception {

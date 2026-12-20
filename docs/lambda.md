@@ -63,3 +63,33 @@ deadline does not interrupt an in-progress storage syscall.
   gathering, `worker_tasks` counts planned invocations and `worker_calls` includes
   attempts. Other worker phase times are sums across winning attempts and overlap.
   Invocation costs and worker memory are outside the scheduler's resource group.
+
+## Reclamation
+
+```bash
+java -jar relive-compactor.jar client.yaml --shard default \
+  --no-flush --no-lower --no-checkpoint --plan-collection
+java -jar relive-compactor.jar client.yaml --shard default --collect
+```
+
+The first command is an audit. Only the second command authorizes physical deletion,
+for exactly one shard. Use the same storage identity and reader protection settings
+as every client. Grant the collector S3 DeleteObject on the matching prefix. On a
+versioned bucket a delete can leave a noncurrent version. No ordinary maintenance or
+audit invocation deletes replaced data.
+
+Every remote output UUID has an EFS ticket under `.maintenance-SHARD` before the
+worker starts writing. Publication releases winning tickets. A lost response,
+cancelled worker or failed transaction can leave a ticket behind. A collector under
+a newer lease waits at least one hour plus clock skew and at least the retirement
+grace. It verifies continuous event history and live references. A previously
+published output is never deleted through the pending-ticket path. Untracked files
+remain untouched. The regular collection plan lists EFS files and retirement
+candidates, not all pending S3 uploads.
+
+For committed replacements the collector backfills missing retirements, checks
+the original replacement event, elapsed grace and current references, then deletes
+retired files idempotently. A completed retirement gets a journal marker. A failure
+can leave a partial set of deletions, so rerun the collector. A trimmed event history
+blocks collection. Preserve the journal, immutable IDs, and historical events until
+a compatible compaction policy for this bookkeeping is available.

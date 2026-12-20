@@ -68,7 +68,9 @@ scripts/run_maintenance.py --jar compactor/build/relive-compactor.jar --config c
 ```
 
 Use [Lambda workers](docs/lambda.md) to run flushes and range merges outside the scheduler.
-Maintenance never deletes files or objects; a collection plan only reports. See [architecture](docs/architecture.md#maintenance).
+A normal round and `--plan-collection` do not delete data. Only an explicit single-shard
+`--collect` round reclaims eligible files. Review [the protection rules](docs/lambda.md#reclamation)
+before running it.
 
 ## Test
 

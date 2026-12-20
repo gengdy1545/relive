@@ -156,10 +156,13 @@ L0 file, measured in bytes. Look up each L0 ID in the original flush event for i
 key bounds. The maintenance report keeps raw keys out of logs.
 
 The lease is renewed during execution, and each publication checks its token. A worker that loses the lease cannot publish. Outputs become visible only through a successful publication; failed rounds may leave unreferenced files. Remote workers reserve output IDs before writing them.
+A separate, opt-in [collection round](lambda.md#reclamation) handles abandoned attempts
+and retired inputs. Routine rounds and collection plans never delete data.
 
 Collection plans apply `retired_grace_ms > 5000 + query_max_ms + clock_skew_ms` and
 current-layout checks to recorded retirements. Missing retirement records are
 backfilled with the observation time. Untracked orphans are reported and retained.
+Collection preserves the metadata and event history.
 
 ## Operational limits
 
