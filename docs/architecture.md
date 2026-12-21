@@ -16,7 +16,13 @@ Data moves through `active segment → sealed segment → L0 SST → L1 SST`. An
 
 ## Data model
 
-The caller routes operations to a shard named in the index catalog. Each entry is `(key, ts, value)`. A read at `ts` selects the newest version at or below `ts` for each key and omits tombstones. Keys and values are opaque bytes, carried as lowercase hex by the API. Timestamps, transaction outcomes and safe read points belong to the caller.
+The caller routes operations to a shard named in the index catalog. Each entry is `(key, ts, value)`. A read at `ts` selects the newest version at or below `ts` for each key. Keys and values are opaque bytes, carried as lowercase hex by the API. Timestamps, transaction outcomes and safe read points belong to the caller.
+
+`ReliveClient.stream` omits tombstones from point and range results. For a single key,
+`ReliveClient.readVersion(shardId, key, snapshot)` uses the same point lookup and returns
+the selected `Protocol.Entry` with its stored timestamp. A null value marks a tombstone,
+and an empty string is a live value. The method returns `null` only if no version exists
+at or below the snapshot.
 
 Each `(key, ts)` must have one value. Repeated copies are deduplicated. Conflicting values within a request are rejected immediately; conflicts across requests fail reads and maintenance when encountered. `bind` records an input identity once in the catalog and rejects a different one.
 

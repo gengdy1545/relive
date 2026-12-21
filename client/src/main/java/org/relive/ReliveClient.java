@@ -395,6 +395,26 @@ public final class ReliveClient implements AutoCloseable {
     public void stream(String shardId, Protocol.Read request, ReadSink sink) throws IOException {
         Objects.requireNonNull(request, "Missing read");
         Objects.requireNonNull(sink, "Missing read sink");
+        query(shardId, request, sink, false);
+    }
+
+    /**
+     * Returns the newest version of the key at or below the snapshot, with its stored timestamp.
+     * A tombstone has a null value. Returns null only when no version qualifies.
+     */
+    public Protocol.Entry readVersion(String shardId, String key, long snapshot) throws IOException {
+        if (key == null) throw new IllegalArgumentException("Missing point key");
+        var point = new Protocol.Scan(key, true, key, true, false, 1);
+        var result = new ReadSink() {
+            Protocol.Entry version;
+            @Override public void begin(long ts, int scans) {}
+            @Override public void entry(int scan, Protocol.Entry entry) { version = entry; }
+        };
+        query(shardId, new Protocol.Read(snapshot, List.of(point)), result, true);
+        return result.version;
+    }
+
+    private void query(String shardId, Protocol.Read request, ReadSink sink, boolean includeTombstones) throws IOException {
         Shard shard = shard(shardId);
         long started = System.nanoTime();
         metrics.queries.increment();
@@ -407,7 +427,7 @@ public final class ReliveClient implements AutoCloseable {
         try (var sources = new Sources(snapshot, request, started)) {
             metrics.querySelect.record(System.nanoTime() - laidOut);
             sources.load();
-            if (request.scans().stream().allMatch(Protocol.Scan::point)) points(request, sources, sink);
+            if (request.scans().stream().allMatch(Protocol.Scan::point)) points(request, sources, sink, includeTombstones);
             else ranges(request, sources, sink);
             sources.check();
         } finally {
@@ -443,7 +463,7 @@ public final class ReliveClient implements AutoCloseable {
         metrics.queryMerge.record(System.nanoTime() - merging);
     }
 
-    private void points(Protocol.Read request, Sources sources, ReadSink sink) throws IOException {
+    private void points(Protocol.Read request, Sources sources, ReadSink sink, boolean includeTombstones) throws IOException {
         long started = System.nanoTime();
         var answers = new ArrayList<SortedRun.Row>();
         for (int i = 0; i < request.scans().size(); i++) answers.add(sources.point(i));
@@ -454,7 +474,7 @@ public final class ReliveClient implements AutoCloseable {
         long returned = 0;
         for (int i = 0; i < answers.size(); i++) {
             var row = answers.get(i);
-            if (row != null && row.value() != null) {
+            if (row != null && (includeTombstones || row.value() != null)) {
                 sink.entry(i, new Protocol.Entry(row.key(), row.ts(), row.value()));
                 returned++;
             }
