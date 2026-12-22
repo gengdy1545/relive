@@ -259,6 +259,13 @@ final class SortedRun implements ReadCache.Resource {
     long minTs() { return minimumTimestamp; }
     long maxTs() { return maximumTimestamp; }
 
+    /** Check the descriptor fields available without reading a data block. */
+    void verifyDirectory(Layout.Run ref) throws IOException {
+        if (count != ref.rows() || minTs() != ref.minTs() || maxTs() != ref.maxTs()
+                || !ref.lower().equals(firstKey()))
+            throw new IOException("SST differs from its layout: " + ref.id());
+    }
+
     /** Bounds cover every stored version, including tombstones; they do not prove source commit coverage. */
     boolean mayContainVersion(long ts) { return count != 0 && ts >= minimumTimestamp && ts <= maximumTimestamp; }
 

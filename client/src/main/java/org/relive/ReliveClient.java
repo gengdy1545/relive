@@ -796,10 +796,7 @@ public final class ReliveClient implements AutoCloseable {
         // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
         input.opening = false;
         try {
-            // The upper bound would cost a read of the last block; the others come with the directory.
-            if (run.count() != ref.rows() || run.minTs() != ref.minTs() || run.maxTs() != ref.maxTs()
-                    || !ref.lower().equals(run.firstKey()))
-                throw new IOException("SST differs from its layout: " + ref.id());
+            run.verifyDirectory(ref);
             return run;
         } catch (IOException mismatch) {
             run.close();

@@ -277,13 +277,14 @@ final class MaintenanceWorker {
         long inputBytes = all.stream().mapToLong(Layout.Run::bytes).sum();
         var opened = new ArrayList<SortedRun>();
         try (var level1 = new LevelOne(all)) {
+            var sources = new ArrayList<SortedRun.Rows>();
             for (var run : all) {
                 if (run.level() != 0) continue;
                 checkTime();
-                opened.add(open(directory, storageId, run));
+                var file = open(directory, storageId, run);
+                opened.add(file);
+                sources.add(checkedRows(file, run));
             }
-            var sources = new ArrayList<SortedRun.Rows>();
-            for (var run : opened) sources.add(run.rows(work.lower(), true, work.upper(), false, false));
             sources.add(level1);
             var merged = new Merged(SortedRun.merge(sources, false));
             long totalRows = all.stream().mapToLong(Layout.Run::rows).sum();
@@ -323,6 +324,34 @@ final class MaintenanceWorker {
         return new SortedRun(input);
     }
 
+    /** Check before seeking. The range containing the advertised last key must
+     * read through EOF, or an understated upper bound could hide a suffix. */
+    private SortedRun.Rows checkedRows(SortedRun file, Layout.Run ref) throws IOException {
+        file.verifyDirectory(ref);
+        boolean first = work.lower() == null || work.lower().compareTo(ref.lower()) <= 0;
+        boolean last = (work.lower() == null || work.lower().compareTo(ref.upper()) <= 0)
+                && (work.upper() == null || work.upper().compareTo(ref.upper()) > 0);
+        var rows = file.rows(first ? null : work.lower(), true, last ? null : work.upper(), false, false);
+        return new SortedRun.Rows() {
+            private long count;
+            private String end;
+
+            @Override public SortedRun.Row next() throws IOException {
+                var row = rows.next();
+                if (row == null) {
+                    if (last && (!ref.upper().equals(end) || first && count != ref.rows()))
+                        throw new IOException("SST end differs from its layout: " + ref.id());
+                } else {
+                    if (row.key().compareTo(ref.lower()) < 0 || row.key().compareTo(ref.upper()) > 0)
+                        throw new IOException("Row outside SST bounds: " + ref.id());
+                    end = row.key();
+                    count++;
+                }
+                return row;
+            }
+        };
+    }
+
     /** L1 files in one layout are disjoint. Feed the merge one ordered cursor
      * so only one object's directory and read-ahead window stay live per worker. */
     private final class LevelOne implements SortedRun.Rows, AutoCloseable {
@@ -343,17 +372,15 @@ final class MaintenanceWorker {
                 if (current == null) {
                     if (next == files.size()) return null;
                     checkTime();
-                    current = open(directory, work.storage(), files.get(next++));
-                    rows = current.rows(work.lower(), true, work.upper(), false, false);
+                    var file = files.get(next++);
+                    current = open(directory, work.storage(), file);
+                    rows = checkedRows(current, file);
                 }
                 var row = rows.next();
                 if (row == null) {
                     close();
                     continue;
                 }
-                var file = files.get(next - 1);
-                if (row.key().compareTo(file.lower()) < 0 || row.key().compareTo(file.upper()) > 0)
-                    throw new IOException("Row outside level-1 input bounds");
                 return row;
             }
         }

@@ -390,6 +390,53 @@ public class MaintenanceTest {
         verify(config, expected, 6);
     }
 
+    @Test public void failedOpenAfterUploadKeepsOldLayoutAndRetirementsUntilRetry() throws Exception {
+        var fault = new MemoryObjectStore() {
+            boolean armed;
+            int uploaded;
+            @Override public void put(String key, Path file) throws IOException {
+                super.put(key, file);
+                if (armed) uploaded++;
+            }
+            @Override public SortedRun.Input open(String key, long bytes) throws IOException {
+                if (armed && uploaded > 0) throw new IOException("late open after upload");
+                return super.open(key, bytes);
+            }
+        };
+        objects = fault;
+        var settings = settings(1, 70_000, 1);
+        var config = config(settings);
+        var random = new Random(17);
+        var expected = write(2, 160, 0, random, config);
+        round(settings);
+        assertTrue(layout().level1().size() >= 4);
+        write(1, 12, 160, random, config).forEach((key, versions) ->
+                expected.computeIfAbsent(key, k -> new TreeMap<>()).putAll(versions));
+        var root = temporary.getRoot().toPath();
+        var flush = new Maintenance.Options(List.of(), root, true, false, false);
+        assertNull(Maintenance.runOnce(config, flush, store, objects).get(0).failure());
+        var before = layout();
+        assertFalse(before.level0().isEmpty());
+        var retirements = store.retirements(shard);
+        int originals = objects.objects.size();
+
+        fault.armed = true;
+        var failed = Maintenance.runOnce(config, Maintenance.Options.all(root), store, objects).get(0);
+        fault.armed = false;
+        assertTrue(failed.toString(), failed.failure() != null && failed.failure().contains("late open after upload"));
+        assertTrue(fault.uploaded > 0);
+        assertEquals(originals + fault.uploaded, objects.objects.size());
+        assertEquals(before.generation(), store.generation(shard));
+        assertEquals(before.level0(), layout().level0());
+        assertEquals(before.level1(), layout().level1());
+        assertEquals(retirements, store.retirements(shard));
+        refreshLayout();
+        verify(config, expected, 172);
+        assertEquals(0, round(settings).level0().runs());
+        refreshLayout();
+        verify(config, expected, 172);
+    }
+
     @Test public void aFailedUploadLeavesInputsAndOrphansThatLaterRoundsTolerate() throws Exception {
         var settings = settings(1, 100_000, 2);
         var config = config(settings);

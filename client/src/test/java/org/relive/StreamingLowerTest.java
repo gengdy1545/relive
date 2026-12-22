@@ -123,4 +123,32 @@ public class StreamingLowerTest {
         assertThrows(IOException.class, () -> lower(null, null));
         assertEquals(0, store.opened);
     }
+
+    @Test public void rejectHiddenTombstoneBeforeSeekingToWorkerCut() throws IOException {
+        Files.createDirectory(temporary.getRoot().toPath().resolve(storage.toString()));
+        file(1, "03", "06", 1, null);
+        var ref = runs.get(0);
+        runs.set(0, new Layout.Run(ref.id(), 1, ref.bytes(), 2, "04", "06", 1, 1));
+        // Another row at 06 would make the result nonempty even after losing the delete.
+        assertThrows(IOException.class, () -> lower("04", null));
+        assertEquals(0, store.live);
+    }
+
+    @Test public void rejectHiddenLastRowAtExclusiveCutAndBadDirectoryStats() throws IOException {
+        Files.createDirectory(temporary.getRoot().toPath().resolve(storage.toString()));
+        for (int level : new int[]{0, 1}) {
+            runs.clear();
+            file(level, "03", "06", 1, null);
+            var ref = runs.get(0);
+            for (var bad : List.of(
+                    new Layout.Run(ref.id(), level, ref.bytes(), 2, "03", "05", 1, 1),
+                    new Layout.Run(ref.id(), level, ref.bytes(), 3, "03", "06", 1, 1),
+                    new Layout.Run(ref.id(), level, ref.bytes(), 2, "03", "06", 1, 2))) {
+                runs.set(0, bad);
+                assertThrows(bad.toString(), IOException.class, () -> lower(null, "06"));
+                assertThrows(bad.toString(), IOException.class, () -> lower("04", "06"));
+                assertEquals(0, store.live);
+            }
+        }
+    }
 }
