@@ -6,6 +6,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -275,13 +276,15 @@ final class MaintenanceWorker {
         var all = work.runs();
         long inputBytes = all.stream().mapToLong(Layout.Run::bytes).sum();
         var opened = new ArrayList<SortedRun>();
-        try {
+        try (var level1 = new LevelOne(all)) {
             for (var run : all) {
+                if (run.level() != 0) continue;
                 checkTime();
                 opened.add(open(directory, storageId, run));
             }
             var sources = new ArrayList<SortedRun.Rows>();
             for (var run : opened) sources.add(run.rows(work.lower(), true, work.upper(), false, false));
+            sources.add(level1);
             var merged = new Merged(SortedRun.merge(sources, false));
             long totalRows = all.stream().mapToLong(Layout.Run::rows).sum();
             long rowBytes = Math.max(32, inputBytes / Math.max(1, totalRows));
@@ -318,6 +321,49 @@ final class MaintenanceWorker {
         var input = run.level() == 0 ? new SortedRun.FileInput(directory.resolve(run.id() + ".sst"), run.bytes(), new CfsIo())
                 : new ReadAhead(objects.open(ReliveClient.objectName(storageId, run.id()), run.bytes()));
         return new SortedRun(input);
+    }
+
+    /** L1 files in one layout are disjoint. Feed the merge one ordered cursor
+     * so only one object's directory and read-ahead window stay live per worker. */
+    private final class LevelOne implements SortedRun.Rows, AutoCloseable {
+        private final List<Layout.Run> files;
+        private int next;
+        private SortedRun current;
+        private SortedRun.Rows rows;
+
+        LevelOne(List<Layout.Run> all) throws IOException {
+            files = all.stream().filter(run -> run.level() == 1)
+                    .sorted(Comparator.comparing(Layout.Run::lower)).toList();
+            for (int i = 1; i < files.size(); i++)
+                if (files.get(i - 1).overlaps(files.get(i))) throw new IOException("Overlapping level-1 inputs");
+        }
+
+        @Override public SortedRun.Row next() throws IOException {
+            while (true) {
+                if (current == null) {
+                    if (next == files.size()) return null;
+                    checkTime();
+                    current = open(directory, work.storage(), files.get(next++));
+                    rows = current.rows(work.lower(), true, work.upper(), false, false);
+                }
+                var row = rows.next();
+                if (row == null) {
+                    close();
+                    continue;
+                }
+                var file = files.get(next - 1);
+                if (row.key().compareTo(file.lower()) < 0 || row.key().compareTo(file.upper()) > 0)
+                    throw new IOException("Row outside level-1 input bounds");
+                return row;
+            }
+        }
+
+        @Override public void close() throws IOException {
+            var done = current;
+            current = null;
+            rows = null;
+            if (done != null) done.close();
+        }
     }
 
     /** A merged stream cut into chunks at key boundaries. */
