@@ -34,13 +34,19 @@ final class DirectReader implements AutoCloseable {
         }
     }
 
+    private void replaceBuffer(int capacity) {
+        // Release our reference before requesting more native memory. Otherwise both buffers must fit at once.
+        buffer = null;
+        buffer = ByteBuffer.allocateDirect(capacity + block).alignedSlice(block);
+    }
+
     /** Bytes from {@code from} to the end of file observed by this call; {@code end} is the observed length. */
     Tail readFrom(long from) throws IOException {
         long position = from - Math.floorMod(from, (long) block);
         var bytes = new java.io.ByteArrayOutputStream();
         int chunk = Math.max(CHUNK, block);
         while (true) {
-            if (buffer == null || buffer.capacity() < chunk) buffer = ByteBuffer.allocateDirect(chunk + block).alignedSlice(block);
+            if (buffer == null || buffer.capacity() < chunk) replaceBuffer(chunk);
             buffer.clear();
             buffer.limit(chunk);
             io.pread();
@@ -72,9 +78,15 @@ final class DirectReader implements AutoCloseable {
         int filled = 0;
         long position = from - Math.floorMod(from, (long) block);
         int chunk = MAX_CHUNK - MAX_CHUNK % block;
-        if (buffer == null || buffer.capacity() < chunk) buffer = ByteBuffer.allocateDirect(chunk + block).alignedSlice(block);
         while (position < to) {
-            int wanted = (int) (Math.min(to + Math.floorMod(-to, (long) block), position + chunk) - position);
+            // Round the distance, not the absolute end offset, which can be near Long.MAX_VALUE.
+            long remaining = to - position;
+            int wanted = (int) Math.min(chunk, remaining + Math.floorMod(-remaining, (long) block));
+            if (buffer == null || buffer.capacity() < wanted) {
+                // A small seal should not retain a full chunk. Grow geometrically on repeated extensions.
+                int capacity = buffer == null ? wanted : Math.max(wanted, Math.min(chunk, 2 * buffer.capacity()));
+                replaceBuffer(capacity);
+            }
             buffer.clear();
             buffer.limit(wanted);
             io.pread();
@@ -89,8 +101,8 @@ final class DirectReader implements AutoCloseable {
                 buffer.get(bytes, filled, take);
                 filled += take;
             }
+            if (read < wanted || read >= remaining) break;
             position += read;
-            if (read < wanted) break; // End of the observed file.
         }
         return filled == bytes.length ? bytes : java.util.Arrays.copyOf(bytes, filled);
     }
@@ -98,7 +110,10 @@ final class DirectReader implements AutoCloseable {
     int block() { return block; }
 
     /** Bytes of the aligned direct buffer this reader keeps between reads. */
-    long retainedBytes() { return buffer == null ? 0 : buffer.capacity() + block; }
+    long retainedBytes() {
+        var current = buffer;
+        return current == null ? 0 : current.capacity() + block;
+    }
 
     @Override public void close() throws IOException {
         buffer = null;
