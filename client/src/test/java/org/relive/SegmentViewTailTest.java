@@ -449,6 +449,7 @@ public class SegmentViewTailTest {
         var view = new SegmentView(Path.of("/nonexistent/test.seg"), null, false, 50, Runnable::run, false, local -> script);
         // The sealed bytes are not visible yet: the load gives up, knowing the final length.
         assertThrows(IOException.class, () -> view.loadThrough(finalLength));
+        assertThrows(IOException.class, () -> refresh(view));
         script.append(record("0002", 2));
         script.append(record("0003", 3)); // after the final length: a write whose force failed
         assertEquals(finalLength, refresh(view));
@@ -456,6 +457,24 @@ public class SegmentViewTailTest {
         assertFalse(has(view, "0003", 3));
         assertTrue(script.calls.toString(), script.calls.contains("aligned " + (finalLength - record("0002", 2).length) + "-" + finalLength));
         assertFalse(script.calls.toString(), script.calls.stream().anyMatch(call -> call.startsWith("aligned") && call.endsWith("eof")));
+    }
+
+    @Test public void aFailedSealedLoadCannotTurnIntoASuccessfulShortRefresh() throws IOException {
+        for (boolean sameMount : new boolean[] {false, true}) {
+            var script = new Script();
+            script.append(record("0001", 1));
+            script.observeAll();
+            var view = view(script, sameMount);
+            long end = refresh(view);
+            var suffix = record("0002", 2);
+            long seal = end + suffix.length;
+            assertThrows(IOException.class, () -> view.loadThrough(seal));
+            assertThrows(IOException.class, () -> refresh(view));
+            script.append(suffix);
+            script.observeAll();
+            assertEquals(seal, refresh(view));
+            assertTrue(has(view, "0002", 2));
+        }
     }
 
     // ---- External uncached reads ----

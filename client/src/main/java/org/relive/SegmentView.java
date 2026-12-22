@@ -118,6 +118,11 @@ final class SegmentView implements ReadCache.Resource {
 
     long decoded() { return decoded; }
 
+    /** A different layout can have learned the seal even if its attempt to read all sealed bytes failed. */
+    private long checkedBound(long bound) throws IOException {
+        if (bound < finalLength) throw new IOException("Segment ends before its known final length: " + path);
+        return bound;
+    }
     /**
      * Decodes a sealed segment through its final length, then checks its descriptor against the records: key bounds
      * and timestamps that disagree with them could exclude the segment from reads that need it, so they fail the
@@ -187,7 +192,7 @@ final class SegmentView implements ReadCache.Resource {
         ProcessMetrics.tailLocal.increment();
         if (bound <= decoded) {
             ProcessMetrics.tailSkips.increment();
-            return bound;
+            return checkedBound(bound);
         }
         ProcessMetrics.tailNewBytes.add(bound - decoded);
         long started = System.nanoTime();
@@ -214,7 +219,7 @@ final class SegmentView implements ReadCache.Resource {
         }
         ProcessMetrics.tailRead.record(System.nanoTime() - started);
         rebuilding = false;
-        return bound;
+        return checkedBound(bound);
     }
 
     /** Reads from the decoded end to the server's end of file, exactly; see {@link #scanTail}. */
@@ -238,7 +243,7 @@ final class SegmentView implements ReadCache.Resource {
         }
         ProcessMetrics.tailRead.record(System.nanoTime() - started);
         rebuilding = false;
-        return decoded;
+        return checkedBound(decoded);
     }
 
     /** The block-aligned uncached read used by the non-adaptive path; never past a final length. */
@@ -270,7 +275,7 @@ final class SegmentView implements ReadCache.Resource {
         }
         ProcessMetrics.tailRead.record(System.nanoTime() - started);
         rebuilding = false;
-        return decoded;
+        return checkedBound(decoded);
     }
 
     /**
@@ -308,7 +313,7 @@ final class SegmentView implements ReadCache.Resource {
         unverified(length);
         ProcessMetrics.tailRead.record(System.nanoTime() - started);
         rebuilding = false;
-        return decoded;
+        return checkedBound(decoded);
     }
 
     /** Counts the bytes between the verified end and the end of file a refresh observed. */

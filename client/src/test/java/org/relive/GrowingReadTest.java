@@ -179,6 +179,47 @@ public class GrowingReadTest {
         }
     }
 
+    @Test public void aCachedLayoutCannotTrustAnEndShorterThanAKnownSeal() throws Exception {
+        var cfg = config(ReliveClientConfig.Reads.DEFAULTS);
+        try (var prior = SegmentWriter.create(directory, UUID.randomUUID());
+             var spare = SegmentWriter.create(directory, UUID.randomUUID())) {
+            store.land(shard, new LayoutEvent.Ready(UUID.randomUUID(), prior.id(), "remote", 1));
+            activate(prior, "remote");
+            append(prior, 1, "aa");
+            long firstEnd = prior.durable();
+            store.land(shard, new LayoutEvent.Ready(UUID.randomUUID(), spare.id(), "remote", 3));
+            var observer = observer();
+            try (var cached = ReliveClient.openExisting(cfg, store, objects, true)) {
+                var old = observer.freshSnapshot();
+                assertEquals(new Protocol.Entry("01", 1, "aa"), cached.readVersion("a", "01", 1));
+                append(prior, 2, "bb");
+                store.land(shard, new LayoutEvent.Rotate(UUID.randomUUID(), "remote", List.of(prior.sealed()), spare.id(), 4));
+                spare.activated();
+                append(spare, 3, null);
+
+                // The new metadata scope learns the seal. Both scopes share the same segment view.
+                store.location = UUID.randomUUID();
+                var path = SegmentWriter.path(directory, prior.id());
+                var original = java.nio.file.Files.readAllBytes(path);
+                try (var file = new java.io.RandomAccessFile(path.toFile(), "rw");
+                     var fresh = ReliveClient.openExisting(cfg, store, objects, true)) {
+                    file.setLength(firstEnd);
+                    file.getChannel().force(true);
+                    assertThrows(IOException.class, () -> fresh.readVersion("a", "01", 2));
+                    assertSame(old.layout, observer.cachedSnapshot().layout);
+                    assertThrows(IOException.class, () -> cached.readVersion("a", "01", 3));
+                    assertThrows(IOException.class, () -> read(cached, 2));
+                    file.seek(firstEnd);
+                    file.write(original, (int) firstEnd, original.length - (int) firstEnd);
+                    file.getChannel().force(true);
+                    assertEquals(new Protocol.Entry("01", 3, null), cached.readVersion("a", "01", 3));
+                    assertTrue(read(cached, 3).isEmpty());
+                    assertEquals(List.of(new Protocol.Entry("01", 2, "bb")), read(cached, 2));
+                    assertSame(old.layout, observer.cachedSnapshot().layout);
+                }
+            } finally { observer.close(); }
+        }
+    }
     private static long tailReads(String path) {
         return switch (path) {
             case "local" -> ProcessMetrics.tailLocal.sum();

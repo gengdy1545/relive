@@ -131,6 +131,8 @@ The bundled Linux native library performs exact uncached reads. Without it, Java
 
 Each query retains its own prefix bound even if another query decodes later rows. An incomplete or torn final record is retried from its start. A valid successor proves that a preceding record was forced: invalid bytes are reread uncached once, then reported as corruption. Every record within a local durable end or sealed final length must be valid. Bytes after a seal are excluded, including from an already cached view.
 
+Once a shared segment view learns a final length, every later refresh through that view must cover the seal or fail, even if the first sealed load failed. This assumes forced bytes remain intact. Without a seal or any evidence of a longer prefix, a remote reader cannot distinguish the loss of whole trailing records from a valid shorter file.
+
 A remote reader can observe complete bytes from a write whose force failed until it learns the seal. This is part of that write's unknown outcome. Missing sources, corruption, conflicting versions and exceeding `query_max_ms` fail the read. Rows streamed before failure are not a successful result.
 
 ### File pruning
