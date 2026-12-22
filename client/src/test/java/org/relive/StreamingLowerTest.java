@@ -109,6 +109,32 @@ public class StreamingLowerTest {
         assertEquals(1, store.peak);
     }
 
+    @Test public void mergeValidatesButDoesNotRetainBloomWords() throws IOException {
+        Files.createDirectory(temporary.getRoot().toPath().resolve(storage.toString()));
+        file(1, "03", "06", 1, null);
+        var ref = runs.get(0);
+        var key = ReliveClient.objectName(storage, ref.id());
+        try (var query = new SortedRun(store.open(key, ref.bytes()));
+             var merge = SortedRun.forMerge(store.open(key, ref.bytes()))) {
+            // One 512-bit filter. A missing filter must never exclude any key.
+            assertEquals(64, query.weight() - merge.weight());
+            assertTrue(query.mayContain("03"));
+            assertTrue(merge.mayContain("03"));
+            assertTrue(merge.mayContain("06"));
+            assertTrue(merge.mayContain("ff"));
+            assertFalse(query.mayContain("ff"));
+            var rows = merge.rows(null, true, null, false, false);
+            assertEquals(new SortedRun.Row("03", 1, null), rows.next());
+            assertEquals(new SortedRun.Row("06", 1, "ee"), rows.next());
+            assertNull(rows.next());
+        }
+        byte[] bytes = store.objects.get(key);
+        bytes[bytes.length - 25] ^= 1; // Last Bloom byte, just before the footer.
+        var error = assertThrows(IOException.class, () -> lower(null, null));
+        assertTrue(error.getMessage(), error.getMessage().contains("directory checksum"));
+        assertEquals(0, store.live);
+    }
+
     @Test public void mismatchedEqualVersionsStillFailAndReleaseInputs() throws IOException {
         prepare();
         file(0, "04", "06", 1, "aa");

@@ -321,7 +321,7 @@ final class MaintenanceWorker {
     private SortedRun open(Path directory, UUID storageId, Layout.Run run) throws IOException {
         var input = run.level() == 0 ? new SortedRun.FileInput(directory.resolve(run.id() + ".sst"), run.bytes(), new CfsIo())
                 : new ReadAhead(objects.open(ReliveClient.objectName(storageId, run.id()), run.bytes()));
-        return new SortedRun(input);
+        return SortedRun.forMerge(input);
     }
 
     /** Check before seeking. The range containing the advertised last key must

@@ -50,7 +50,7 @@ final class SortedRun implements ReadCache.Resource {
     private final Object identity;
     private final int readAheadBlocks;
     private final long size;
-    // Block directory and Bloom filter are cached; row blocks are read from their storage on demand.
+    // Only query readers retain the Bloom filter. All readers validate the full directory.
     private final long[] blockOffsets, firstOrdinals, bloom;
     private final int[] blockLengths;
     private final String[] firstKeys;
@@ -125,6 +125,11 @@ final class SortedRun implements ReadCache.Resource {
         weight = source.weight;
     }
 
+    /** Lower scans every assigned version and needs no key membership tests. */
+    static SortedRun forMerge(Input input) throws IOException {
+        return new SortedRun(input, null, null, 0, null, 0, false);
+    }
+
     /**
      * Blocks read by this run are shared through {@code cache} under its identity, and a cursor moving through
      * consecutive blocks fetches up to {@code readAheadBytes} of them with one read.
@@ -134,7 +139,7 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening) throws IOException {
-        this(input, cache, identity, readAheadBytes, opening, 0);
+        this(input, cache, identity, readAheadBytes, opening, 0, true);
     }
 
     static boolean usableTail(int tail, long bytes) {
@@ -142,6 +147,11 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint) throws IOException {
+        this(input, cache, identity, readAheadBytes, opening, hint, true);
+    }
+
+    SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint, boolean retainBloom)
+            throws IOException {
         this.input = input;
         this.cache = cache;
         this.identity = identity;
@@ -206,11 +216,11 @@ final class SortedRun implements ReadCache.Resource {
                 throw new IOException("Sorted timestamp bounds exclude a block");
             int words = bytes.getInt();
             if (words < 8 || words % 8 != 0 || bytes.remaining() != 8L * words) throw new IOException("Invalid sorted Bloom filter");
-            long footprint = 64 + 8L * words + 8L * blocks * 3;
+            long footprint = 64 + (retainBloom ? 8L * words : 0) + 8L * blocks * 3;
             for (String key : firstKeys) footprint += key.length() + 40;
             weight = footprint;
-            bloom = new long[words];
-            bytes.asLongBuffer().get(bloom);
+            bloom = retainBloom ? new long[words] : null;
+            if (retainBloom) bytes.asLongBuffer().get(bloom);
             if (opening != null && directory > tailStart) {
                 opening.owner = this;
                 opening.tail = end;
@@ -274,7 +284,7 @@ final class SortedRun implements ReadCache.Resource {
 
     /** As {@link #mayContain(String)} with {@link #hash}, so one lookup hashes its key once. */
     boolean mayContain(long hash) {
-        return mayContain(bloom, hash);
+        return bloom == null || mayContain(bloom, hash);
     }
 
     static boolean mayContain(long[] bloom, long hash) {
