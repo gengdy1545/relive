@@ -47,6 +47,7 @@ public final class ReliveClient implements AutoCloseable {
     private static final Executor IO = IoExecutor.POOL;
 
     private final ReliveClientConfig config;
+    private final boolean batchPoints = Boolean.getBoolean("relive.experimental.batchPoints");
     private final boolean openingPoints = Boolean.getBoolean("relive.experimental.openingPoints");
     private final MetaStore metadata;
     private final Path directory;
@@ -466,8 +467,7 @@ public final class ReliveClient implements AutoCloseable {
 
     private void points(Protocol.Read request, Sources sources, ReadSink sink, boolean includeTombstones) throws IOException {
         long started = System.nanoTime();
-        var answers = new ArrayList<SortedRun.Row>();
-        for (int i = 0; i < request.scans().size(); i++) answers.add(sources.point(i));
+        var answers = sources.points();
         long merging = System.nanoTime();
         metrics.querySst.record(merging - started);
         sources.check();
@@ -612,17 +612,45 @@ public final class ReliveClient implements AutoCloseable {
             return failure;
         }
 
-        /** The newest version of a point scan's key at or below the read timestamp, tombstones included. */
-        SortedRun.Row point(int number) throws IOException {
+        /** A batch defers only the final, disjoint L1 candidate. Preserve serial order across overlapping L0s. */
+        List<SortedRun.Row> points() throws IOException {
+            int count = request.scans().size();
+            var answers = new ArrayList<SortedRun.Row>(count);
+            boolean batch = batchPoints && count > 1 && level0.stream().allMatch(List::isEmpty)
+                    && level1.stream().filter(files -> !files.isEmpty()).limit(2).count() == 2;
+            var files = batch ? new LinkedHashMap<SortedRun, SortedRun.Points>() : null;
+            var pending = batch ? new SortedRun.Points[count] : null;
+            for (int i = 0; i < count; i++) {
+                if (batch) PointIO.check(deadline);
+                answers.add(point(i, files, pending));
+            }
+            if (batch) {
+                SortedRun.resolve(files.values(), deadline);
+                for (int i = 0; i < count; i++) {
+                    if (pending[i] == null) continue;
+                    var row = pending[i].result(request.scans().get(i).lower());
+                    answers.set(i, merge(answers.get(i), row));
+                }
+                PointIO.check(deadline);
+            }
+            return answers;
+        }
+
+        private SortedRun.Row merge(SortedRun.Row best, SortedRun.Row row) throws IOException {
+            if (row == null) return best;
+            var newest = IndexReads.newest(best, row);
+            metrics.versionsCompared.increment();
+            return newest;
+        }
+
+        private SortedRun.Row point(int number, Map<SortedRun, SortedRun.Points> files, SortedRun.Points[] pending)
+                throws IOException {
             var scan = request.scans().get(number);
             long ts = request.ts();
             SortedRun.Row best = null;
             for (var segment : segments.get(number)) {
                 var row = views.get(segment.id()).newest(scan.lower(), ts, bounds.get(segment.id()));
-                if (row != null) {
-                    best = IndexReads.newest(best, row);
-                    metrics.versionsCompared.increment();
-                }
+                best = merge(best, row);
             }
             var candidates = new ArrayList<>(level0.get(number));
             candidates.addAll(level1.get(number));
@@ -630,18 +658,20 @@ public final class ReliveClient implements AutoCloseable {
             for (var ref : candidates) {
                 // Versions are unique, so a file whose newest possible version is older cannot change the answer.
                 if (best != null && best.ts() >= Math.min(ts, ref.maxTs())) break;
-                var opening = openingPoints && ref.level() == 1 ? new SortedRun.Opening() : null;
+                var opening = (files != null || openingPoints) && ref.level() == 1 ? new SortedRun.Opening() : null;
                 var run = run(ref, opening);
+                var file = files == null ? null : files.computeIfAbsent(run, r -> r.new Points(ts, opening));
                 if (!run.mayContain(scan.lower())) {
                     metrics.bloomNegatives[kind(ref)].increment();
                     continue;
                 }
                 metrics.searched[kind(ref)].increment();
-                var row = run.visible(scan, ts, opening).next();
-                if (row != null) {
-                    best = IndexReads.newest(best, row);
-                    metrics.versionsCompared.increment();
+                if (file != null) {
+                    file.add(scan.lower());
+                    pending[number] = file;
+                    break;
                 }
+                best = merge(best, run.visible(scan, ts, opening).next());
             }
             return best;
         }

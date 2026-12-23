@@ -1,7 +1,7 @@
 # Random read options
 
-The default client keeps the existing read, publication and storage formats. The following
-two choices are independent. Neither needs new SSTs, a metadata migration or a service.
+The default client keeps the existing read, publication and storage formats. These options
+require no new SSTs, metadata migration or service.
 
 ## Reuse data already read
 
@@ -16,6 +16,30 @@ timestamp, the search can start there. A key match alone cannot exclude a newer 
 version in the preceding block. All other sources still compete at the caller's snapshot,
 including tombstones. Existing cache hits, L0 reads, ranges and maintenance retain their
 normal I/O paths.
+
+## Read independent L1 blocks together
+
+Set `-Drelive.experimental.batchPoints=true` before opening a client. This opt-in
+path operates inside one existing all-point request. It needs at least two point
+scans with L1 candidates and no eligible L0 candidates anywhere in the group. It
+includes opening reuse and the exact fence shortcut above for eligible batches.
+Other requests use the existing path with their own `openingPoints` setting.
+
+The caller pins files, opens directories serially and checks the normal Bloom
+filter and snapshot bounds. The batch shares duplicate lookups on each file.
+It reads adjacent demanded blocks in a single range up to 256 KiB, without
+bridging a gap. If a version history may cross a block boundary, the reader
+searches the preceding block first. It requests the next block only if needed
+and its first key matches. A second round can therefore be necessary.
+
+The caller and at most three extra readers run data reads. All clients in the
+JVM share three helper permits. With none available the caller runs the work
+itself. There is no wait for another request to arrive. Each load claims its
+blocks when it starts. The caller waits for shared loads within the query
+deadline and drains its own started reads before releasing pins or delivering
+results. An in-progress storage operation can delay return past the deadline.
+Results retain scan order and duplicate positions, with the same snapshot and
+deletion rules. Physical cache eviction order can change under contention.
 
 ## Choose a reader for an intact group
 

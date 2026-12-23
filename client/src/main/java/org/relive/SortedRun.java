@@ -11,9 +11,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.zip.CRC32C;
 
 import static java.nio.file.StandardOpenOption.*;
@@ -357,6 +362,13 @@ final class SortedRun implements ReadCache.Resource {
     /** The first row at/after a (key, descending timestamp) target, or strictly after it. */
     private long seek(Block cursor, String key, long ts, boolean after) throws IOException {
         if (key == null) return after ? count : 0;
+        int low = lowerBound(key, ts, after);
+        if (cursor.point && low < firstKeys.length && firstTimestamps[low] == ts && firstKeys[low].equals(key))
+            return firstOrdinals[low];
+        return seekPredecessor(cursor, key, ts, after, low);
+    }
+
+    private int lowerBound(String key, long ts, boolean after) {
         int low = 0, high = firstKeys.length;
         while (low < high) {
             int mid = (low + high) >>> 1;
@@ -364,10 +376,10 @@ final class SortedRun implements ReadCache.Resource {
             if (c < 0 || c == 0 && after) low = mid + 1;
             else high = mid;
         }
-        // The fence names an actual row. Only an exact (key, bounded snapshot) match rules out
-        // a visible newer version at the end of the preceding block.
-        if (cursor.point && low < firstKeys.length && firstTimestamps[low] == ts && firstKeys[low].equals(key))
-            return firstOrdinals[low];
+        return low;
+    }
+
+    private long seekPredecessor(Block cursor, String key, long ts, boolean after, int low) throws IOException {
         if (low == 0) return 0;
         int block = low - 1, first = 1, last = (int) (firstOrdinals[low] - firstOrdinals[block]);
         while (first < last) {
@@ -378,6 +390,180 @@ final class SortedRun implements ReadCache.Resource {
             else last = mid;
         }
         return firstOrdinals[block] + first;
+    }
+
+    /** One query's point lookups on a pinned L1. The caller plans and seeks. Each read owns its claims. */
+    final class Points {
+        private static final int MAX_JOIN = 256 << 10;
+        private final long ts;
+        private final byte[] tail;
+        private final Map<String, Target> keys = new LinkedHashMap<>();
+        private final TreeMap<Integer, Page> pages = new TreeMap<>();
+
+        private final class Page {
+            final BlockKey key;
+            DecodedBlock data;
+            CompletableFuture<ReadCache.Sized> waiting;
+            boolean needed, owned;
+
+            Page(int block) {
+                key = new BlockKey(identity, block);
+                data = cache.block(key);
+            }
+
+            void claim() {
+                if (data != null || waiting != null) return;
+                waiting = cache.claim(key);
+                if (waiting != null) return;
+                owned = true;
+                // A loader may have published and released between our probe and claim.
+                DecodedBlock cached = cache.block(key);
+                if (cached != null) publish(cached);
+            }
+
+            void publish(DecodedBlock block) {
+                data = block;
+                cache.loaded(key, block);
+                owned = false;
+            }
+        }
+
+        private final class Target {
+            final String key;
+            final int fence;
+            Page predecessor;
+            Page selected;
+            int slot;
+
+            Target(String key) {
+                this.key = key;
+                fence = lowerBound(key, ts, false);
+                // Retain a resident successor even when decoding the predecessor could evict it.
+                if (fence < firstKeys.length && firstKeys[fence].equals(key))
+                    selected = pages.computeIfAbsent(fence, Page::new);
+                if (fence > 0 && !(selected != null && firstTimestamps[fence] == ts)
+                        && firstOrdinals[fence] - firstOrdinals[fence - 1] > 1) {
+                    predecessor = pages.computeIfAbsent(fence - 1, Page::new);
+                    predecessor.needed = true;
+                } else if (selected != null) {
+                    selected.needed = true;
+                }
+            }
+
+            void advance() throws IOException {
+                if (predecessor == null) return;
+                var cursor = new Block();
+                cursor.current = predecessor.data;
+                long at = seekPredecessor(cursor, key, ts, false, fence);
+                if (at < firstOrdinals[fence]) {
+                    selected = predecessor;
+                    slot = (int) (at - firstOrdinals[fence - 1]);
+                } else if (selected != null) {
+                    // An exhausted predecessor can only continue at a matching first key.
+                    selected.needed = true;
+                }
+            }
+
+            Row result() throws IOException {
+                if (selected == null) return null;
+                var block = selected.data;
+                var row = decode(block.rows(), block.slots(), slot);
+                return row.key().equals(key) ? row : null;
+            }
+        }
+
+        Points(long snapshot, Opening opening) {
+            ts = Math.min(snapshot, maximumTimestamp);
+            tail = opening != null && opening.owner == SortedRun.this ? opening.tail : null;
+        }
+
+        void add(String key) throws IOException {
+            var target = keys.computeIfAbsent(key, Target::new);
+            var page = target.predecessor == null ? target.selected : target.predecessor;
+            // Serve complete opening hits before moving on to a different file.
+            if (page != null && page.data == null && covered(page.key.number())) {
+                int i = page.key.number();
+                load(i, i + 1);
+            }
+        }
+
+        Row result(String key) throws IOException { return keys.get(key).result(); }
+
+        private long start(int block) { return block == 0 ? 0 : blockOffsets[block]; }
+
+        private boolean covered(int block) {
+            return tail != null && start(block) >= size - tail.length;
+        }
+
+        private void schedule(List<PointIO.Read> reads) throws IOException {
+            int assigned = 0;
+            for (var page : pages.values()) {
+                int first = page.key.number();
+                if (first < assigned || !page.needed || page.data != null || page.waiting != null) continue;
+                if (covered(first)) {
+                    load(first, first + 1);
+                    continue;
+                }
+                int end = first + 1;
+                while (true) {
+                    Page next = pages.get(end);
+                    if (next == null || !next.needed || next.data != null || next.waiting != null || covered(end)
+                            || blockOffsets[end] + blockLengths[end] + 4L - start(first) > MAX_JOIN) break;
+                    end++;
+                }
+                int limit = end;
+                reads.add(() -> load(first, limit));
+                assigned = limit;
+            }
+        }
+
+        // Claim only at execution. A queued or cancelled range must never block another query.
+        private void load(int first, int end) throws IOException {
+            try {
+                while (first < end) {
+                    Page page = pages.get(first);
+                    page.claim();
+                    if (!page.owned) {
+                        first++;
+                        continue;
+                    }
+                    int to = first + 1;
+                    while (to < end) {
+                        Page neighbour = pages.get(to);
+                        neighbour.claim();
+                        if (!neighbour.owned) break;
+                        to++;
+                    }
+                    var loaded = readBlocks(first, to, tail);
+                    for (int i = first; i < to; i++) pages.get(i).publish(loaded.get(i - first));
+                    first = to;
+                }
+            } catch (IOException | RuntimeException | Error failure) {
+                for (int i = first; i < end; i++) {
+                    var page = pages.get(i);
+                    if (page.owned) cache.failed(page.key, failure);
+                }
+                throw failure;
+            }
+        }
+    }
+
+    static void resolve(Collection<Points> files, long deadline) throws IOException {
+        readPoints(files, deadline);
+        for (var file : files) for (var key : file.keys.values()) key.advance();
+        readPoints(files, deadline);
+    }
+
+    private static void readPoints(Collection<Points> files, long deadline) throws IOException {
+        PointIO.check(deadline);
+        var reads = new ArrayList<PointIO.Read>();
+        for (var file : files) file.schedule(reads);
+        PointIO.run(reads, deadline);
+        // All our claims are complete before waiting on others, including overlapping reversed batches.
+        for (var file : files) for (var page : file.pages.values()) {
+            if (page.data == null && page.waiting != null)
+                page.data = (DecodedBlock) PointIO.await(page.waiting, deadline);
+        }
     }
 
     /** The block in which a (key, descending timestamp) target falls, from the directory alone. */
