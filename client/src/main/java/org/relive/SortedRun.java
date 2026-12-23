@@ -66,6 +66,8 @@ final class SortedRun implements ReadCache.Resource {
      * and it widens its reads while it moves through consecutive blocks.
      */
     private static final class Block {
+        boolean point;
+        byte[] openingTail;
         DecodedBlock current, previous;
         boolean descending;
         int last = -1, window, initial = 1;
@@ -84,6 +86,12 @@ final class SortedRun implements ReadCache.Resource {
     }
     private record BlockKey(Object run, int number) {}
 
+    /** Owned by the opening point request, never by a shared run or its cache. */
+    static final class Opening {
+        private SortedRun owner;
+        private byte[] tail;
+    }
+
     SortedRun(Input input) throws IOException { this(input, null, null, 0); }
 
     /**
@@ -91,6 +99,10 @@ final class SortedRun implements ReadCache.Resource {
      * consecutive blocks fetches up to {@code readAheadBytes} of them with one read.
      */
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes) throws IOException {
+        this(input, cache, identity, readAheadBytes, null);
+    }
+
+    SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening) throws IOException {
         this.input = input;
         this.cache = cache;
         this.identity = identity;
@@ -158,6 +170,10 @@ final class SortedRun implements ReadCache.Resource {
             weight = footprint;
             bloom = new long[words];
             bytes.asLongBuffer().get(bloom);
+            if (opening != null && directory > tailStart) {
+                opening.owner = this;
+                opening.tail = end;
+            }
         } catch (IOException | RuntimeException error) {
             try { input.close(); } catch (IOException close) { error.addSuppressed(close); }
             throw error instanceof IOException io ? io : new IOException("Invalid sorted file directory", error);
@@ -254,7 +270,7 @@ final class SortedRun implements ReadCache.Resource {
      * are neither cached nor being read by another cursor. Concurrent misses of one block share one read.
      */
     private DecodedBlock block(Block cursor, int block) throws IOException {
-        if (cache == null) return readBlocks(block, block + 1).get(0);
+        if (cache == null) return readBlocks(block, block + 1, cursor.openingTail).get(0);
         var key = new BlockKey(identity, block);
         DecodedBlock cached = cache.block(key);
         if (cached != null) return cached;
@@ -277,7 +293,7 @@ final class SortedRun implements ReadCache.Resource {
             else to = neighbour + 1;
         }
         try {
-            var blocks = readBlocks(from, to);
+            var blocks = readBlocks(from, to, cursor.openingTail);
             for (int b = from; b < to; b++) cache.loaded(new BlockKey(identity, b), blocks.get(b - from));
             return blocks.get(block - from);
         } catch (IOException | RuntimeException | Error failure) {
@@ -287,10 +303,16 @@ final class SortedRun implements ReadCache.Resource {
         }
     }
 
-    /** Reads blocks [from, to) with one request and checks each; a read of block 0 also checks the file header. */
-    private List<DecodedBlock> readBlocks(int from, int to) throws IOException {
+    /** Validate demanded blocks identically whether they came with the directory or need a new read. */
+    private List<DecodedBlock> readBlocks(int from, int to, byte[] openingTail) throws IOException {
         long start = from == 0 ? 0 : blockOffsets[from], end = blockOffsets[to - 1] + blockLengths[to - 1] + 4L;
-        byte[] bytes = read(Math.toIntExact(end - start), start).array();
+        byte[] bytes;
+        if (openingTail != null && start >= size - openingTail.length) {
+            bytes = openingTail;
+            start = size - openingTail.length;
+        } else {
+            bytes = read(Math.toIntExact(end - start), start).array();
+        }
         if (from == 0 && !Arrays.equals(bytes, 0, 8, MAGIC, 0, 8)) throw new IOException("Invalid sorted file header");
         var blocks = new ArrayList<DecodedBlock>(to - from);
         for (int b = from; b < to; b++) {
@@ -342,6 +364,10 @@ final class SortedRun implements ReadCache.Resource {
             if (c < 0 || c == 0 && after) low = mid + 1;
             else high = mid;
         }
+        // The fence names an actual row. Only an exact (key, bounded snapshot) match rules out
+        // a visible newer version at the end of the preceding block.
+        if (cursor.point && low < firstKeys.length && firstTimestamps[low] == ts && firstKeys[low].equals(key))
+            return firstOrdinals[low];
         if (low == 0) return 0;
         int block = low - 1, first = 1, last = (int) (firstOrdinals[low] - firstOrdinals[block]);
         while (first < last) {
@@ -433,10 +459,16 @@ final class SortedRun implements ReadCache.Resource {
 
     /** One candidate per logical key, including tombstones; seek over both newer and older history. */
     Rows visible(Protocol.Scan scan, long ts) throws IOException {
+        return visible(scan, ts, null);
+    }
+
+    Rows visible(Protocol.Scan scan, long ts, Opening opening) throws IOException {
         if (ts < minimumTimestamp) return () -> null;
         if (scan.point()) {
             var cursor = new Block();
-            long ordinal = seek(cursor, scan.lower(), ts, false);
+            cursor.point = opening != null;
+            if (opening != null && opening.owner == this) cursor.openingTail = opening.tail;
+            long ordinal = seek(cursor, scan.lower(), cursor.point ? Math.min(ts, maximumTimestamp) : ts, false);
             return new Rows() {
                 boolean returned;
                 public Row next() throws IOException {

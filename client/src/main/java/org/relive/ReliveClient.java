@@ -47,6 +47,7 @@ public final class ReliveClient implements AutoCloseable {
     private static final Executor IO = IoExecutor.POOL;
 
     private final ReliveClientConfig config;
+    private final boolean openingPoints = Boolean.getBoolean("relive.experimental.openingPoints");
     private final MetaStore metadata;
     private final Path directory;
     private final UUID storageId;
@@ -629,13 +630,14 @@ public final class ReliveClient implements AutoCloseable {
             for (var ref : candidates) {
                 // Versions are unique, so a file whose newest possible version is older cannot change the answer.
                 if (best != null && best.ts() >= Math.min(ts, ref.maxTs())) break;
-                var run = run(ref);
+                var opening = openingPoints && ref.level() == 1 ? new SortedRun.Opening() : null;
+                var run = run(ref, opening);
                 if (!run.mayContain(scan.lower())) {
                     metrics.bloomNegatives[kind(ref)].increment();
                     continue;
                 }
                 metrics.searched[kind(ref)].increment();
-                var row = run.visible(scan, ts).next();
+                var row = run.visible(scan, ts, opening).next();
                 if (row != null) {
                     best = IndexReads.newest(best, row);
                     metrics.versionsCompared.increment();
@@ -678,13 +680,14 @@ public final class ReliveClient implements AutoCloseable {
         }
 
         private SortedRun.Rows cursor(Layout.Run ref, Protocol.Scan scan, long ts) throws IOException {
-            var run = run(ref);
+            var opening = openingPoints && ref.level() == 1 && scan.point() ? new SortedRun.Opening() : null;
+            var run = run(ref, opening);
             if (scan.point() && !run.mayContain(scan.lower())) {
                 metrics.bloomNegatives[kind(ref)].increment();
                 return () -> null;
             }
             metrics.searched[kind(ref)].increment();
-            return run.visible(scan, ts);
+            return run.visible(scan, ts, opening);
         }
 
         /** Nonoverlapping runs in scan order, each opened when the previous one is exhausted. */
@@ -711,19 +714,19 @@ public final class ReliveClient implements AutoCloseable {
             }
         }
 
-        SortedRun run(Layout.Run ref) throws IOException {
+        SortedRun run(Layout.Run ref, SortedRun.Opening opening) throws IOException {
             var run = runs.get(ref.id());
             if (run == null) {
                 check();
-                run = open(ref);
+                run = open(ref, opening);
                 runs.put(ref.id(), run);
                 metrics.accessed[kind(ref)].increment();
             }
             return run;
         }
 
-        private SortedRun open(Layout.Run ref) throws IOException {
-            var pin = cache.pin(new CacheKey(storageId, runKey(ref)), SortedRun.class, () -> openRun(ref));
+        private SortedRun open(Layout.Run ref, SortedRun.Opening opening) throws IOException {
+            var pin = cache.pin(new CacheKey(storageId, runKey(ref)), SortedRun.class, () -> openRun(ref, opening));
             synchronized (pins) { pins.add(pin); }
             return pin.get();
         }
@@ -741,7 +744,7 @@ public final class ReliveClient implements AutoCloseable {
     private static Object runKey(Layout.Run ref) { return new RunKey(ref.id(), ref.level()); }
 
     /** A published SST is complete before its reference; a lookup or cached length on this host may still lag briefly. */
-    private SortedRun openRun(Layout.Run ref) throws IOException {
+    private SortedRun openRun(Layout.Run ref, SortedRun.Opening opening) throws IOException {
         metrics.runOpens.increment();
         long started = System.nanoTime();
         RunInput input;
@@ -757,7 +760,7 @@ public final class ReliveClient implements AutoCloseable {
                     throw new IOException("Published SST is unavailable: " + ref.id(), unavailable);
             }
         }
-        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes());
+        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening);
         // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
         input.opening = false;
         try {

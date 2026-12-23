@@ -8,6 +8,8 @@ Relive is an embedded, versioned ordered key-value index for real-time lakehouse
 
 See [architecture](docs/architecture.md) for semantics and operational limits, and [storage format](docs/format.md) for encoding.
 
+See [random read options](docs/read-optimizations.md) for optional L1 point reuse and four-reader placement.
+
 ## Build
 
 Requires JDK 17 and Maven 3.9. Linux x86-64 builds also use GCC and the JDK headers for native I/O.

@@ -90,6 +90,26 @@ public class SstTimingTest {
         if (bytes > 0) assertTrue(stage, fine[1] > 0);
     }
 
+    @Test public void openingPointReuseIsLimitedToEligibleObjectReads() throws Exception {
+        var objects = new MemoryObjectStore();
+        var local = publish(0, objects, false);
+        var remote = publish(1, objects, false);
+        String flag = "relive.experimental.openingPoints";
+        String prior = System.setProperty(flag, "true");
+        try (var owner = reader(objects)) {
+            point(owner, "11", 10);
+            point(owner, "21", 10);
+            timing(owner.stats(), "level0_data_read", 1, 0, local.firstBlock);
+            timing(owner.stats(), "level1_open_read", 1, 0, remote.open);
+            timing(owner.stats(), "level1_data_read", 0, 0, 0);
+            point(owner, "22", 4);
+            timing(owner.stats(), "level1_data_read", 1, 0, remote.allBlocks - remote.firstBlock);
+        } finally {
+            if (prior == null) System.clearProperty(flag);
+            else System.setProperty(flag, prior);
+        }
+    }
+
     @Test public void openingRangesIncludeTheWholeTailAndContinuationWhileHitsNeedNoInput() throws Exception {
         var objects = new MemoryObjectStore();
         var file = publish(0, objects, false);
