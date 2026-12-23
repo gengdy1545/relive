@@ -94,9 +94,7 @@ public class SstTimingTest {
         var objects = new MemoryObjectStore();
         var local = publish(0, objects, false);
         var remote = publish(1, objects, false);
-        String flag = "relive.experimental.openingPoints";
-        String prior = System.setProperty(flag, "true");
-        try (var owner = reader(objects)) {
+        try (var owner = reader(objects, true)) {
             point(owner, "11", 10);
             point(owner, "21", 10);
             timing(owner.stats(), "level0_data_read", 1, 0, local.firstBlock);
@@ -104,9 +102,73 @@ public class SstTimingTest {
             timing(owner.stats(), "level1_data_read", 0, 0, 0);
             point(owner, "22", 4);
             timing(owner.stats(), "level1_data_read", 1, 0, remote.allBlocks - remote.firstBlock);
+        }
+    }
+
+    private ReliveClient reader(MemoryObjectStore objects, boolean reuse) throws IOException {
+        String flag = "relive.experimental.openingPoints";
+        String prior = System.setProperty(flag, Boolean.toString(reuse));
+        try {
+            return reader(objects);
         } finally {
             if (prior == null) System.clearProperty(flag);
             else System.setProperty(flag, prior);
+        }
+    }
+
+    @Test public void mixedPointFirstAcrossVersionFenceWithReuse() throws Exception {
+        mixedFence(true, true);
+    }
+
+    @Test public void mixedRangeFirstAcrossVersionFenceWithReuse() throws Exception {
+        mixedFence(true, false);
+    }
+
+    @Test public void mixedPointFirstAcrossVersionFenceWithoutReuse() throws Exception {
+        mixedFence(false, true);
+    }
+
+    @Test public void mixedRangeFirstAcrossVersionFenceWithoutReuse() throws Exception {
+        mixedFence(false, false);
+    }
+
+    private void mixedFence(boolean reuse, boolean pointFirst) throws Exception {
+        var objects = new MemoryObjectStore();
+        var id = UUID.randomUUID();
+        var path = temporary.getRoot().toPath().resolve(id + ".sst");
+        var key = "ab".repeat(12);
+        // The second block starts with the delete at 1. The last row of the first block wins at 2.
+        int[] next = {513};
+        var written = SortedRun.writeFile(path, () -> {
+            if (next[0] == 0) return null;
+            int ts = next[0]--;
+            return new SortedRun.Row(key, ts, ts == 1 ? null : "");
+        }, 513);
+        objects.put(ReliveClient.objectName(storage, id), path);
+        var run = new Layout.Run(id, 1, written.bytes(), 513, key, key, 1, 513);
+        store.land(shard, new LayoutEvent.Lower(UUID.randomUUID(), UUID.randomUUID(), List.of(), List.of(),
+                List.of(run), 1));
+
+        var point = new Protocol.Scan(key, true, key, true, false, 1);
+        var range = new Protocol.Scan(key, true, key + "00", true, false, 0);
+        var scans = pointFirst ? List.of(point, range) : List.of(range, point);
+        try (var client = reader(objects, reuse)) {
+            for (long ts : new long[]{2, 1, 3}) {
+                var found = new ArrayList<Protocol.Entry>();
+                client.stream("a", new Protocol.Read(ts, scans), new ReliveClient.ReadSink() {
+                    @Override public void begin(long snapshot, int count) {
+                        assertEquals(ts, snapshot);
+                        assertEquals(2, count);
+                    }
+                    @Override public void entry(int scan, Protocol.Entry row) {
+                        assertEquals(found.size(), scan);
+                        found.add(row);
+                    }
+                });
+                var visible = new Protocol.Entry(key, ts, "");
+                assertEquals(ts == 1 ? List.of() : List.of(visible, visible), found);
+            }
+            assertEquals(new Protocol.Entry(key, 1, null), client.readVersion("a", key, 1));
         }
     }
 
@@ -143,7 +205,7 @@ public class SstTimingTest {
         var objects = new MemoryObjectStore();
         var file = publish(0, objects, true);
         var object = publish(1, objects, false);
-        try (var client = reader(objects)) {
+        try (var client = reader(objects, false)) {
             point(client, "11", 9);
             point(client, "21", 4);
             var stats = client.stats();
