@@ -264,9 +264,10 @@ final class MaintenanceWorker {
 
     private static long millis(long nanos) { return TimeUnit.NANOSECONDS.toMillis(nanos); }
 
-    private static Layout.Run run(UUID id, int level, SortedRun.Written written, long rows) {
+    private Layout.Run run(UUID id, int level, SortedRun.Written written, long rows) {
         return new Layout.Run(id, level, written.bytes(), rows, written.bounds().lower(), written.bounds().upper(),
-                written.minTs(), written.maxTs());
+                written.minTs(), written.maxTs(),
+                work.version() == 2 && SortedRun.usableTail(written.tailBytes(), written.bytes()) ? written.tailBytes() : 0);
     }
 
     private MaintenanceDispatch.Result lower() throws IOException {

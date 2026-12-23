@@ -16,6 +16,7 @@ import java.util.Arrays;
 public final class Protocol {
     public static final int MAX_BYTES = 8 * 1024 * 1024;
     public static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT)
+            .registerTypeAdapter(Layout.Run.class, new Layout.RunSerializer())
             .disableHtmlEscaping().serializeNulls().create();
 
     private Protocol() {}
@@ -85,6 +86,7 @@ public final class Protocol {
             if (!fields.containsAll(object.keySet())) throw new IllegalArgumentException("Unexpected fields");
             for (var field : record.getRecordComponents()) {
                 var member = object.get(field.getName());
+                if (record == Layout.Run.class && field.getName().equals("tailBytes") && member == null) continue;
                 check(member, field.getGenericType());
             }
         } else if (type == long.class || type == int.class) {

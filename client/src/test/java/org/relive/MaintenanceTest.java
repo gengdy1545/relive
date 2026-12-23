@@ -740,6 +740,46 @@ public class MaintenanceTest {
                 root, root, objects, remaining);
     }
 
+    @Test public void hintedLowerSurvivesLostReplyAndColdCheckpoint() throws Exception {
+        var limits = settings(1, 2 << 20, 1);
+        var id = UUID.randomUUID();
+        int[] index = {0};
+        var file = storage().resolve(id + ".sst");
+        var w = SortedRun.writeFile(file, () -> index[0] == 20000 ? null :
+                new SortedRun.Row(java.util.HexFormat.of().toHexDigits(index[0]++), 5, null), 20000);
+        var input = new Layout.Run(id, 0, w.bytes(), 20000, w.bounds().lower(), w.bounds().upper(), 5, 5);
+        store.land(shard, new LayoutEvent.Flush(UUID.randomUUID(), UUID.randomUUID(), List.of(), List.of(input), 1));
+        var replies = new ArrayList<String>();
+        var dispatch = new MaintenanceDispatch((request, time) -> {
+            String response = worker(request, time);
+            replies.add(Protocol.decode(request, MaintenanceDispatch.Work.class).digest());
+            if (replies.size() == 1) throw new IOException("lost worker reply");
+            return response;
+        }, 2 << 20, 1, 2);
+        long before = store.generation(shard);
+        store.inject(LayoutEvent.Lower.class, MemoryMetaStore.Fault.UNKNOWN_APPLIED);
+        String property = "relive.experimental.directoryHints";
+        String old = System.setProperty(property, "true");
+        try {
+            var report = Maintenance.runOnce(config(limits), Maintenance.Options.all(temporary.getRoot().toPath()),
+                    store, objects, dispatch).get(0);
+            assertNull(report.failure());
+        } finally {
+            if (old == null) System.clearProperty(property);
+            else System.setProperty(property, old);
+        }
+        assertEquals(2, replies.size());
+        assertEquals(replies.get(0), replies.get(1));
+        assertEquals(before + 1, store.generation(shard));
+        var ref = Layout.fromLines(layout().lines()).level1().get(0);
+        assertTrue(ref.tailBytes() > 65536);
+        try (var reader = observer(config(limits))) {
+            assertEquals(new Protocol.Entry("00000005", 5, null), reader.readVersion("a", "00000005", 5));
+            assertEquals(2L, (long) reader.stats().reads().get("level1_reads"));
+            assertNull(reader.readVersion("a", "00000005", 4));
+        }
+    }
+
     @Test public void parallelRangesRetryOnlyLostReplyAndPublishOnce() throws Exception {
         var limits = settings(1, 80_000, 1);
         var config = config(limits);

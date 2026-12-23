@@ -416,6 +416,14 @@ public final class Maintenance {
         return execute(layouts, held, storageId, List.of(), selection, started);
     }
 
+    static LayoutEvent fitEvent(LayoutEvent event) {
+        if (event instanceof LayoutEvent.Lower lower && lower.outputs().stream().anyMatch(r -> r.tailBytes() != 0)
+                && event.encode().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 390 * 1024)
+            return new LayoutEvent.Lower(lower.id(), lower.task(), lower.level0(), lower.level1(),
+                    lower.outputs().stream().map(Layout.Run::withoutTail).toList(), lower.at());
+        return event;
+    }
+
     private Task execute(LayoutReader layouts, HeldLease held, UUID storageId, List<Layout.Segment> segments,
                          Selection selection, long started) throws IOException {
         var lease = held.lease;
@@ -426,10 +434,10 @@ public final class Maintenance {
         var phases = new LinkedHashMap<>(result.phases());
         long publishing = System.nanoTime();
         var inputs = selection == null ? null : selection.inputs();
-        LayoutEvent event = selection == null
+        LayoutEvent event = fitEvent(selection == null
                 ? new LayoutEvent.Flush(job, job, segments.stream().map(Layout.Segment::id).toList(), outputs, System.currentTimeMillis())
                 : new LayoutEvent.Lower(job, job, selection.level0().stream().map(Layout.Run::id).toList(),
-                        inputs.level1(), outputs, System.currentTimeMillis());
+                        inputs.level1(), outputs, System.currentTimeMillis()));
         // Leave room for partition/sort keys and attributes in the DynamoDB item.
         if (event.encode().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 390 * 1024)
             throw new IOException("Maintenance event exceeds DynamoDB budget");

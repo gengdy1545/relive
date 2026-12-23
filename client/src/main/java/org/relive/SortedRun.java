@@ -108,6 +108,14 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening) throws IOException {
+        this(input, cache, identity, readAheadBytes, opening, 0);
+    }
+
+    static boolean usableTail(int tail, long bytes) {
+        return tail > TAIL_BYTES && tail <= 4 * 1024 * 1024 && tail <= bytes - 8;
+    }
+
+    SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint) throws IOException {
         this.input = input;
         this.cache = cache;
         this.identity = identity;
@@ -116,7 +124,8 @@ final class SortedRun implements ReadCache.Resource {
             size = input.size();
             if (size < 32) throw new IOException("Invalid sorted file header");
             // One read from the end holds the footer and, in smaller files, the directory and the header too.
-            int tail = (int) Math.min(size, TAIL_BYTES);
+            // Only the footer determines directory bounds. A short hint costs a prefix read.
+            int tail = usableTail(hint, size) ? hint : (int) Math.min(size, TAIL_BYTES);
             long tailStart = size - tail;
             byte[] end = read(tail, tailStart).array();
             if (tailStart == 0 && !Arrays.equals(end, 0, 8, MAGIC, 0, 8)) throw new IOException("Invalid sorted file header");
@@ -766,7 +775,7 @@ final class SortedRun implements ReadCache.Resource {
         }
     }
 
-    record Written(long bytes, long logicalBytes, Bounds bounds, long minTs, long maxTs) {}
+    record Written(long bytes, long logicalBytes, Bounds bounds, long minTs, long maxTs, int tailBytes) {}
 
     /** Formats one independent, seekable run at the current channel position. */
     private static Written write(FileChannel channel, Rows rows, long keys, int bufferSize) throws IOException {
@@ -832,7 +841,8 @@ final class SortedRun implements ReadCache.Resource {
         output.writeInt(crc(all, 0, all.length));
         output.write(MAGIC);
         output.flush();
-        return new Written(offset + all.length + 24, logicalBytes, new Bounds(lower, upper), minimumTimestamp, maximumTimestamp);
+        return new Written(offset + all.length + 24, logicalBytes, new Bounds(lower, upper), minimumTimestamp, maximumTimestamp,
+                all.length + 24);
     }
 
     static void add(long[] bloom, long hash) {

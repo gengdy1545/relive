@@ -90,3 +90,21 @@ The research branch also tests cache packing, directory length hints and optiona
 L1 indexes. Inline indexes can remove a cold directory request but an unresolved negative
 can cost an extra read. None of these format or cache changes is required here. Promotion
 still requires matched workload comparisons and first independent post-ACK visibility tests.
+
+## Exact L1 directory length
+
+A large Bloom filter can push the directory beyond the normal 64 KiB opening
+read. An upgraded maintainer can request a version 2 Lower with
+`-Drelive.experimental.directoryHints=true`. The default still produces version
+1 work. Flush and the SST bytes are unchanged. Upgrade every metadata reader
+and worker before enabling this experiment. Turning it off stops emitting
+new hints. Existing hinted events, runs and checkpoints still need upgraded
+readers.
+
+The optional integer `tailBytes` counts the directory and its 24-byte footer.
+Only L1 lengths above 64 KiB through 4 MiB that leave room for the header
+qualify. A reader uses the hint for the first range, validates the footer,
+fetches any missing prefix and checks the entire directory CRC before use.
+Hints do not bypass Bloom, version or block validation. Legacy descriptors
+omit the field. Merge requests exclude input hints. Large worker responses
+and Lower events drop output hints before the normal publication size check.

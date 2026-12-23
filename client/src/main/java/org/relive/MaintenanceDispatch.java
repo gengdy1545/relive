@@ -45,7 +45,7 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
             MetaStore.identifier(shard);
             segments = List.copyOf(segments);
             runs = List.copyOf(runs);
-            if (version != 1 || job == null || storage == null || token < 1 || limits == null
+            if (version != 1 && (version != 2 || !segments.isEmpty()) || job == null || storage == null || token < 1 || limits == null
                     || segments.isEmpty() == runs.isEmpty()
                     || !segments.isEmpty() && (lower != null || upper != null || segments.stream().anyMatch(s -> !s.sealed()))
                     || lower != null && upper != null && lower.compareTo(upper) >= 0)
@@ -87,7 +87,13 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
     static String runWorker(Work job, Path root, Path temporary, ObjectStore objects, long remainingMillis)
             throws IOException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remainingMillis);
-        return Protocol.JSON.toJson(new MaintenanceWorker(job, root, temporary, objects, deadline, true).execute());
+        var result = new MaintenanceWorker(job, root, temporary, objects, deadline, true).execute();
+        String reply = Protocol.JSON.toJson(result);
+        // A single result this large cannot fit a publication with all hints anyway.
+        if (job.version() == 2 && reply.getBytes(StandardCharsets.UTF_8).length > 390 * 1024)
+            return Protocol.JSON.toJson(job.result(result.outputs().stream().map(Layout.Run::withoutTail).toList(),
+                    result.phases()));
+        return reply;
     }
 
     // Start a new range at an actual file's first key. L1 is disjoint, L0 may span several tasks.
@@ -115,9 +121,11 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
         var all = new ArrayList<Layout.Run>();
         if (selection != null) {
             all.addAll(selection.level0());
-            all.addAll(selection.level1());
+            // Workers open merge inputs normally. Keep input bytes independent of hint adoption.
+            selection.level1().stream().map(Layout.Run::withoutTail).forEach(all::add);
         }
         var cuts = selection == null || remote == null ? List.<String>of() : cuts(selection, remote.rangeBytes());
+        int version = selection != null && Boolean.getBoolean("relive.experimental.directoryHints") ? 2 : 1;
         var jobs = new ArrayList<Work>();
         var store = config.objectStore();
         for (int i = 0; i <= cuts.size(); i++) {
@@ -125,7 +133,7 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
             String to = i == cuts.size() ? null : cuts.get(i);
             var runs = all.stream().filter(r -> (from == null || r.upper().compareTo(from) >= 0)
                     && (to == null || r.lower().compareTo(to) < 0)).toList();
-            jobs.add(new Work(1, job, storage, lease.shard().id(), lease.token(),
+            jobs.add(new Work(version, job, storage, lease.shard().id(), lease.token(),
                     store == null ? "" : store.bucket(), store == null ? "" : store.prefix(),
                     config.maintenance(), segments, runs, from, to));
         }
@@ -150,7 +158,7 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
                 boolean empty = job.flush() && job.segments().stream().allMatch(Layout.Segment::empty);
                 if (result.outputs().isEmpty() != empty) throw new IOException("Missing or unexpected output");
                 for (var run : result.outputs()) {
-                    if (!ids.add(run.id()) || run.level() != (job.flush() ? 0 : 1)
+                    if (!ids.add(run.id()) || job.version() == 1 && run.tailBytes() != 0 || run.level() != (job.flush() ? 0 : 1)
                             || job.lower() != null && run.lower().compareTo(job.lower()) < 0
                             || job.upper() != null && run.upper().compareTo(job.upper()) >= 0
                             || !outputs.isEmpty() && outputs.get(outputs.size()-1).upper().compareTo(run.lower()) >= 0)

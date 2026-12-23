@@ -67,14 +67,37 @@ final class Layout {
     }
 
     /** Level 0 lives on the shared filesystem, level 1 in object storage. Keys are inclusive hex bounds. */
-    record Run(UUID id, int level, long bytes, long rows, String lower, String upper, long minTs, long maxTs) {
+    record Run(UUID id, int level, long bytes, long rows, String lower, String upper, long minTs, long maxTs,
+               int tailBytes) {
+        Run(UUID id, int level, long bytes, long rows, String lower, String upper, long minTs, long maxTs) {
+            this(id, level, bytes, rows, lower, upper, minTs, maxTs, 0);
+        }
+
+        Run withoutTail() {
+            return tailBytes == 0 ? this : new Run(id, level, bytes, rows, lower, upper, minTs, maxTs);
+        }
+
         public Run {
+            if (tailBytes != 0 && (level != 1 || !SortedRun.usableTail(tailBytes, bytes)))
+                throw new IllegalArgumentException("Invalid L1 directory hint");
             if (id == null || level < 0 || level > 1 || bytes < 1 || rows < 1 || minTs < 0 || maxTs < minTs)
                 throw new IllegalArgumentException("Invalid run");
             new SortedRun.Bounds(lower, upper);
         }
         boolean overlaps(Run other) {
             return lower.compareTo(other.upper) <= 0 && upper.compareTo(other.lower) >= 0;
+        }
+    }
+
+    /** Keep legacy events and worker digests byte-identical when the optional hint is absent. */
+    static final class RunSerializer implements com.google.gson.JsonSerializer<Run> {
+        private record Legacy(UUID id, int level, long bytes, long rows, String lower, String upper, long minTs, long maxTs) {}
+        @Override public com.google.gson.JsonElement serialize(Run r, java.lang.reflect.Type type,
+                                                               com.google.gson.JsonSerializationContext context) {
+            var obj = context.serialize(new Legacy(r.id(), r.level(), r.bytes(), r.rows(), r.lower(), r.upper(),
+                    r.minTs(), r.maxTs())).getAsJsonObject();
+            if (r.tailBytes() != 0) obj.addProperty("tailBytes", r.tailBytes());
+            return obj;
         }
     }
 

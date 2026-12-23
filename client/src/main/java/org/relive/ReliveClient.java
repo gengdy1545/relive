@@ -792,7 +792,7 @@ public final class ReliveClient implements AutoCloseable {
                     throw new IOException("Published SST is unavailable: " + ref.id(), unavailable);
             }
         }
-        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening);
+        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening, ref.tailBytes());
         // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
         input.opening = false;
         try {
