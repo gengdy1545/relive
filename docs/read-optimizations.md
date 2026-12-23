@@ -26,7 +26,11 @@ includes opening reuse and the exact fence shortcut above for eligible batches.
 Other requests use the existing path with their own `openingPoints` setting.
 
 The caller pins files, opens directories serially and checks the normal Bloom
-filter and snapshot bounds. The batch shares duplicate lookups on each file.
+filter and snapshot bounds. Before scheduling a miss on an already open file,
+the caller can resolve a complete point hit from one resident block. A miss or
+an inconclusive block still goes through the normal batch planner. The request
+retains decoded blocks so that a later opening hit cannot evict the only copy
+needed by a duplicate point. The batch shares block reads on each file.
 It reads adjacent demanded blocks in a single range up to 256 KiB, without
 bridging a gap. If a version history may cross a block boundary, the reader
 searches the preceding block first. It requests the next block only if needed

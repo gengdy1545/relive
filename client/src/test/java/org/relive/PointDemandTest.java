@@ -88,6 +88,53 @@ public class PointDemandTest {
         }
     }
 
+    @Test public void residentAnswersMustBeCompleteAndNeverStartIo() throws IOException {
+        var data = fixture(true);
+        try (var run = new SortedRun(data, new ReadCache(100000), UUID.randomUUID(), 0)) {
+            assertNull(run.new Points(8, null).resident("10"));
+            assertEquals(1, data.calls.get());
+            var deletion = find(run, "10", 8);
+            assertEquals(new SortedRun.Row("10", 7, null), deletion);
+            assertEquals(deletion, run.new Points(8, null).resident("10"));
+            assertEquals(new SortedRun.Row("10", 9, "55".repeat(16350)),
+                    run.new Points(Long.MAX_VALUE, null).resident("10"));
+            // An exhausted resident predecessor is inconclusive even if its last row is a deletion.
+            assertNull(run.new Points(6, null).resident("10"));
+            assertEquals(2, data.calls.get());
+            var empty = find(run, "10", 6);
+            assertEquals(new SortedRun.Row("10", 5, ""), empty);
+            assertEquals(empty, run.new Points(5, null).resident("10"));
+            assertNull(run.new Points(4, null).resident("10"));
+            assertEquals(3, data.calls.get());
+        }
+    }
+
+    @Test public void keepResidentBlockAcrossOpeningTailEviction() throws IOException {
+        var cache = new ReadCache(20000);
+        var first = fixture(true);
+        var path = temporary.newFolder().toPath().resolve("next.sst");
+        var values = List.of(new SortedRun.Row("40", 1, "cc".repeat(16384))).iterator();
+        SortedRun.writeFile(path, () -> values.hasNext() ? values.next() : null, 1);
+        var second = new Data(Files.readAllBytes(path));
+        var opening = new SortedRun.Opening();
+        try (var a = new SortedRun(first, cache, UUID.randomUUID(), 0);
+             var b = new SortedRun(second, cache, UUID.randomUUID(), 0, opening)) {
+            var expected = find(a, "10", 8);
+            var left = a.new Points(8, null);
+            assertEquals(expected, left.resident("10"));
+            var right = b.new Points(8, opening);
+            right.add("40"); // The opening tail evicts the first block from the shared cache.
+            assertNull(a.new Points(8, null).resident("10"));
+            var duplicate = left.resident("10");
+            if (duplicate == null) left.add("10");
+            SortedRun.resolve(List.of(left, right), System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
+            assertEquals(expected, duplicate == null ? left.result("10") : duplicate);
+            assertEquals("40", right.result("40").key());
+            assertEquals(1, second.calls.get());
+            assertEquals(2, first.calls.get()); // directory and original block only
+        }
+    }
+
     @Test public void sharedWaitTimesOutWithoutCancellingOrDuplicatingTheOwner() throws Exception {
         var data = fixture(true);
         try (var run = new SortedRun(data, new ReadCache(100000), UUID.randomUUID(), 0)) {

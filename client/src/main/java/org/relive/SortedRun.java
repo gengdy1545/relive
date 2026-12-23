@@ -363,9 +363,13 @@ final class SortedRun implements ReadCache.Resource {
     private long seek(Block cursor, String key, long ts, boolean after) throws IOException {
         if (key == null) return after ? count : 0;
         int low = lowerBound(key, ts, after);
-        if (cursor.point && low < firstKeys.length && firstTimestamps[low] == ts && firstKeys[low].equals(key))
+        if (cursor.point && exactFence(low, key, ts))
             return firstOrdinals[low];
         return seekPredecessor(cursor, key, ts, after, low);
+    }
+
+    private boolean exactFence(int fence, String key, long ts) {
+        return fence < firstKeys.length && firstTimestamps[fence] == ts && firstKeys[fence].equals(key);
     }
 
     private int lowerBound(String key, long ts, boolean after) {
@@ -477,6 +481,24 @@ final class SortedRun implements ReadCache.Resource {
             tail = opening != null && opening.owner == SortedRun.this ? opening.tail : null;
         }
 
+        // A complete resident answer needs no batch entry. Leave crossings to the normal planner.
+        Row resident(String key) throws IOException {
+            if (tail != null || !keys.isEmpty()) return null;
+            int fence = lowerBound(key, ts, false);
+            boolean exact = exactFence(fence, key, ts);
+            int block = exact ? fence : fence - 1;
+            if (block < 0 || !exact && firstOrdinals[block + 1] - firstOrdinals[block] == 1) return null;
+            // An opening hit on a later file can evict this block before a duplicate lookup.
+            DecodedBlock hit = pages.computeIfAbsent(block, Page::new).data;
+            if (hit == null) return null;
+            var cursor = new Block();
+            cursor.current = hit;
+            long ordinal = exact ? firstOrdinals[block] : seekPredecessor(cursor, key, ts, false, fence);
+            if (ordinal == firstOrdinals[block + 1]) return null;
+            var row = row(cursor, block, (int) (ordinal - firstOrdinals[block]));
+            return row.key().equals(key) ? row : null;
+        }
+
         void add(String key) throws IOException {
             var target = keys.computeIfAbsent(key, Target::new);
             var page = target.predecessor == null ? target.selected : target.predecessor;
@@ -549,6 +571,12 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     static void resolve(Collection<Points> files, long deadline) throws IOException {
+        boolean pending = false;
+        for (var file : files) if (!file.keys.isEmpty()) pending = true;
+        if (!pending) {
+            PointIO.check(deadline);
+            return;
+        }
         readPoints(files, deadline);
         for (var file : files) for (var key : file.keys.values()) key.advance();
         readPoints(files, deadline);

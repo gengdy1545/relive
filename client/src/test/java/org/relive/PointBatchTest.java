@@ -179,6 +179,18 @@ public class PointBatchTest {
         }
     }
 
+    @Test public void combineHotHitsWithColdMissesWithoutRereadingOrBridging() throws Exception {
+        var objects = new Objects(0);
+        try (var client = reader(objects, true)) {
+            verify(client, 6, 14);
+            assertEquals(2, objects.data.get());
+            verify(client, 6, 14, 2, 6, 10, 14, 18, 22);
+            assertEquals(5, objects.data.get()); // 2, 10 and the contiguous pair 18/22
+            verify(client, 22, 14, 10, 6, 2, 2, 18, 14);
+            assertEquals(5, objects.data.get());
+        }
+    }
+
     @Test public void joinOnlyTouchingDemand() throws Exception {
         for (boolean batch : new boolean[]{false, true}) {
             var objects = new Objects(0);

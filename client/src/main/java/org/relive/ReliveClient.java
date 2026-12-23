@@ -667,6 +667,8 @@ public final class ReliveClient implements AutoCloseable {
                 }
                 metrics.searched[kind(ref)].increment();
                 if (file != null) {
+                    var hot = file.resident(scan.lower());
+                    if (hot != null) return merge(best, hot);
                     file.add(scan.lower());
                     pending[number] = file;
                     break;
