@@ -75,6 +75,17 @@ saved requests on three of four shapes and tied on irregular skew. Placement alo
 no demonstrated general advantage over least-assigned dispatch. These experiments used
 the research branch. This port has separate local regression coverage.
 
+A separate EC2 diagnostic on client revision `66d5384` timed eight-point
+`stream` requests against one 51–68 MiB generated SST with in-process metadata
+and real S3 ranges over warm HTTP connections. Each request started with a
+cold client cache. Both modes enabled opening reuse. Across 64 pairs per
+geometry, median time fell from 264 to 118 ms for scattered blocks, 261 to
+89 ms for four pairs and 259 to 84 ms for adjacent blocks. Including two
+directory reads, GET counts changed from 10 to 10, 6 and 3 respectively.
+Bytes matched in every pair. The later resident shortcut has separate local
+coverage. These timings cover a single-file diagnostic with an instrumented
+transport. They do not establish concurrent throughput or a default setting.
+
 The research branch also tests cache packing, directory length hints and optional inline
 L1 indexes. Inline indexes can remove a cold directory request but an unresolved negative
 can cost an extra read. None of these format or cache changes is required here. Promotion
