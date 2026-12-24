@@ -125,6 +125,9 @@ public final class ReliveClient implements AutoCloseable {
         out.put("layouts", LayoutCache.stats());
         out.put("metadata_requests", MetaMetrics.snapshot());
         out.put("fine", ProcessMetrics.fine());
+        out.put("experimental", Map.of(
+                "drop_level1_bloom", Boolean.getBoolean("relive.experimental.dropLevel1Bloom"),
+                "directory_hints", Boolean.getBoolean("relive.experimental.directoryHints")));
         return out;
     }
 

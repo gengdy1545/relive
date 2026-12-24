@@ -302,6 +302,10 @@ public class AsyncWriterTest {
             ForceChannel.beforeForce(b, "a", gate);
 
             try (var queue = new AsyncWriter(List.of(a, b), "a", 32, 512, 256 * 1024, true)) {
+                assertEquals(32, queue.maxBatchRows());
+                assertEquals(512, queue.queueRowLimit());
+                assertEquals(256 * 1024, queue.combineBytes());
+                assertTrue(queue.skipBusyKeys());
                 // First writer stalls on a 100-row HyBench-scale write (> old CAPACITY=64).
                 var slow = queue.submit(write(10, 100, 2)).toCompletableFuture();
                 try {

@@ -86,6 +86,14 @@ public final class AsyncWriter implements AutoCloseable {
         }
     }
 
+    public int maxBatchRows() { return maxBatchRows; }
+
+    public int queueRowLimit() { return queueRowLimit; }
+
+    public int combineBytes() { return combineBytes; }
+
+    public boolean skipBusyKeys() { return skipBusyKeys; }
+
     /**
      * May block for admission. Requests sharing a key run in admission order. Independent writes
      * may complete out of order. Cancelling a dependent future never withdraws an accepted write.
