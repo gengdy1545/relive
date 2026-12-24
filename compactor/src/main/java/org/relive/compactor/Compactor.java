@@ -26,12 +26,14 @@ public final class Compactor {
         boolean flush = true, lower = true, checkpoint = true, plan = false;
         String function = null;
         long rangeBytes = 1L << 30;
+        long invocationTimeoutMillis = MaintenanceDispatch.DEFAULT_INVOCATION_TIMEOUT_MS;
         int parallelism = 4, attempts = 3;
         boolean collect = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--lambda" -> function = argument(args, ++i);
                 case "--range-bytes" -> rangeBytes = Long.parseLong(argument(args, ++i));
+                case "--invocation-timeout-ms" -> invocationTimeoutMillis = Long.parseLong(argument(args, ++i));
                 case "--parallelism" -> parallelism = Integer.parseInt(argument(args, ++i));
                 case "--attempts" -> attempts = Integer.parseInt(argument(args, ++i));
                 case "--collect" -> collect = true;
@@ -59,9 +61,9 @@ public final class Compactor {
             reports = Maintenance.runOnce(settings, options);
         } else {
             if (settings.objectStore() == null) throw new IllegalArgumentException("Lambda requires object storage");
-            try (var transport = new LambdaTransport(function, settings.objectStore().region())) {
+            try (var transport = new LambdaTransport(function, settings.objectStore().region(), invocationTimeoutMillis)) {
                 reports = Maintenance.runOnce(settings, options,
-                        new MaintenanceDispatch(transport, rangeBytes, parallelism, attempts));
+                        new MaintenanceDispatch(transport, rangeBytes, parallelism, attempts, invocationTimeoutMillis));
             }
         }
         var json = new Gson();
@@ -82,6 +84,6 @@ public final class Compactor {
     private static void usage() {
         throw new IllegalArgumentException(
                 "Usage: java -jar relive-compactor.jar CONFIG [--shard ID]... [--temporary DIR] [--no-flush] [--no-lower] [--no-checkpoint] [--plan-collection] "
-                        + "[--lambda NAME --parallelism N --range-bytes BYTES --attempts N] or CONFIG --shard ID --collect");
+                        + "[--lambda NAME --parallelism N --range-bytes BYTES --attempts N --invocation-timeout-ms MS] or CONFIG --shard ID --collect");
     }
 }

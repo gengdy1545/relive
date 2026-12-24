@@ -22,7 +22,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Synchronous scatter/gather. Workers never receive database credentials or publish layouts. */
-public record MaintenanceDispatch(Transport transport, long rangeBytes, int concurrency, int attempts) {
+public record MaintenanceDispatch(Transport transport, long rangeBytes, int concurrency, int attempts,
+                                  long invocationTimeoutMillis) {
+    /** AWS Lambda max execution is 15 minutes; bound each RPC so dropped responses leave room to retry. */
+    public static final long DEFAULT_INVOCATION_TIMEOUT_MS = 930_000L;
+
     @FunctionalInterface
     public interface Transport {
         String invoke(String request, long remainingMillis) throws IOException;
@@ -31,10 +35,15 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
     @FunctionalInterface
     interface Guard { void check() throws IOException; }
 
+    public MaintenanceDispatch(Transport transport, long rangeBytes, int concurrency, int attempts) {
+        this(transport, rangeBytes, concurrency, attempts, DEFAULT_INVOCATION_TIMEOUT_MS);
+    }
+
     public MaintenanceDispatch {
         Objects.requireNonNull(transport);
-        if (rangeBytes < 1 || concurrency < 1 || concurrency > 64 || attempts < 1 || attempts > 5)
-            throw new IllegalArgumentException("Invalid range size, concurrency or retry limit");
+        if (rangeBytes < 1 || concurrency < 1 || concurrency > 64 || attempts < 1 || attempts > 5
+                || invocationTimeoutMillis < 1_000L || invocationTimeoutMillis > 1_800_000L)
+            throw new IllegalArgumentException("Invalid range size, concurrency, retry limit or invocation timeout");
     }
 
     // Explicit protocol. Bounds are inclusive on the left and exclusive on the right.
@@ -190,9 +199,10 @@ public record MaintenanceDispatch(Transport transport, long rangeBytes, int conc
             guard.check();
             long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             if (remaining <= 0 || Thread.currentThread().isInterrupted()) throw new IOException("Worker cancelled");
+            long attemptBudget = Math.min(remaining, invocationTimeoutMillis);
             calls.incrementAndGet();
             try {
-                String response = transport.invoke(request, remaining);
+                String response = transport.invoke(request, attemptBudget);
                 return Protocol.decode(response, Result.class);
             } catch (IOException transientFailure) {
                 if (attempt >= attempts) throw transientFailure;

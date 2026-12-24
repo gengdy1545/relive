@@ -907,6 +907,24 @@ public class MaintenanceTest {
         verify(config(limits), expected, 105);
     }
 
+    @Test public void invocationTimeoutCapsEachAttemptIndependentlyOfRoundDeadline() throws Exception {
+        var limits = settings(1, 80_000, 1);
+        var expected = write(1, 60, 0, new Random(901), config(limits));
+        var budgets = new ArrayList<Long>();
+        var dropped = new java.util.concurrent.atomic.AtomicBoolean();
+        var dispatch = new MaintenanceDispatch((request, time) -> {
+            budgets.add(time);
+            if (dropped.compareAndSet(false, true)) throw new IOException("simulated dropped Lambda response");
+            return worker(request, time);
+        }, 1 << 20, 2, 2, 5_000L);
+        var report = Maintenance.runOnce(config(limits), Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects, dispatch).get(0);
+        assertNull(report.failure());
+        assertTrue(budgets.size() >= 2);
+        for (long budget : budgets) assertTrue("Attempt budget must be capped at 5000 ms, was " + budget, budget > 0 && budget <= 5_000L);
+        verify(config(limits), expected, 60);
+    }
+
     @Test public void expiredRemoteOwnerCannotCommitEvenAfterAllOutputsAreReady() throws Exception {
         var limits = settings(1, 80_000, 1);
         write(1, 20, 0, new Random(240), config(limits));
