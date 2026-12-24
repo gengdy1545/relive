@@ -34,6 +34,8 @@ public final class AsyncWriter implements AutoCloseable {
         int size() { return write.rows().size(); }
     }
 
+    private record KeyVersion(String key, long ts) {}
+
     /**
      * Use distinct writable clients on the same index exclusively for this queue's writes.
      * The limit (1..64) bounds opportunistic combining. A larger caller request runs alone.
@@ -163,11 +165,15 @@ public final class AsyncWriter implements AutoCloseable {
 
     /**
      * Scans a bounded FIFO prefix so independent writes can run on idle writers while a busy key is
-     * in flight. Every key of every skipped request is added to {@code skipped} so transitive
-     * dependencies across multi-key writes are never reordered.
+     * in flight, and distinct-timestamp writes to the same non-busy key can coalesce into one
+     * atomic forced batch. Every key of every skipped request is added to {@code skipped} so
+     * transitive dependencies across multi-key writes are never reordered, and requests sharing the
+     * exact same {@code (key, ts)} are never combined into the same batch.
      */
     private List<Pending> selectUnblocked() {
         var group = new ArrayList<Pending>();
+        var batchKeys = new HashSet<String>();
+        Set<KeyVersion> batchVersions = null;
         Set<String> skipped = null;
         int count = 0, payload = Integer.BYTES, scanned = 0;
         var iterator = queue.iterator();
@@ -179,6 +185,20 @@ public final class AsyncWriter implements AutoCloseable {
                 for (var row : next.write().rows()) skipped.add(row.key());
                 continue;
             }
+            if (!group.isEmpty() && overlaps(next, batchKeys)) {
+                if (batchVersions == null) {
+                    batchVersions = new HashSet<>();
+                    for (var member : group) {
+                        for (var row : member.write().rows())
+                            batchVersions.add(new KeyVersion(row.key(), row.ts()));
+                    }
+                }
+                if (overlapsVersion(next, batchVersions)) {
+                    if (skipped == null) skipped = new HashSet<>();
+                    for (var row : next.write().rows()) skipped.add(row.key());
+                    continue;
+                }
+            }
             if (!group.isEmpty() && (count + next.size() > maxBatchRows
                     || payload + next.bytes() > combineBytes)) {
                 // Preserve FIFO progress once the batch budget is reached instead of starving larger requests.
@@ -188,10 +208,21 @@ public final class AsyncWriter implements AutoCloseable {
             group.add(next);
             count += next.size();
             payload += next.bytes();
-            for (var row : next.write().rows()) busy.add(row.key());
+            for (var row : next.write().rows()) {
+                batchKeys.add(row.key());
+                if (batchVersions != null) batchVersions.add(new KeyVersion(row.key(), row.ts()));
+            }
             if (count >= maxBatchRows || payload >= combineBytes) break;
         }
+        busy.addAll(batchKeys);
         return group;
+    }
+
+    private static boolean overlapsVersion(Pending request, Set<KeyVersion> versions) {
+        for (var row : request.write().rows()) {
+            if (versions.contains(new KeyVersion(row.key(), row.ts()))) return true;
+        }
+        return false;
     }
 
     private void consume(ReliveClient client) {

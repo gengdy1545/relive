@@ -354,4 +354,93 @@ public class AsyncWriterTest {
             }
         }
     }
+
+    @Test(timeout = 25000) public void skipBusyKeysCoalescesSameKeyDistinctTimestampsIntoOneForce() throws Exception {
+        try (var a = ReliveClient.openExisting(config, store);
+             var reader = ReliveClient.openExisting(config, store, true)) {
+            a.write("a", write(0, 1, 1));
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var forces = new AtomicInteger();
+            ForceChannel.beforeForce(a, "a", () -> {
+                if (forces.incrementAndGet() == 1) {
+                    entered.countDown();
+                    await(release);
+                }
+            });
+            try (var queue = new AsyncWriter(List.of(a), "a", 32, 512, 256 * 1024, true)) {
+                var r0 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("00000099", 1, "aa")))).toCompletableFuture();
+                try {
+                    await(entered);
+                    // Queue 5 writes to the same hot key at distinct timestamps (including a tombstone and multi-key write).
+                    var r1 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000aa", 10, "a1")))).toCompletableFuture();
+                    var r2 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000aa", 11, "a2")))).toCompletableFuture();
+                    var r3 = queue.submit(new Protocol.Write(List.of(
+                            new Protocol.Mutation("000000aa", 12, null),
+                            new Protocol.Mutation("000000bb", 12, "b1")))).toCompletableFuture();
+                    var r4 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000aa", 13, "a4")))).toCompletableFuture();
+                    var r5 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000aa", 14, "a5")))).toCompletableFuture();
+                    var ordered = r5.thenApply(ack -> r1.isDone() && r2.isDone() && r3.isDone() && r4.isDone());
+                    release.countDown();
+                    assertEquals(1, r0.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r5.get(3, TimeUnit.SECONDS).rows());
+                    assertTrue("Coalesced batch must still fire ACKs in admission order", ordered.get(3, TimeUnit.SECONDS));
+                } finally {
+                    release.countDown();
+                }
+            }
+            // Only 2 forces total: r0 + one coalesced batch for all 5 hot-key requests!
+            assertEquals(2, forces.get());
+            assertEquals("a1", reader.readVersion("a", "000000aa", 10).value());
+            assertEquals("a2", reader.readVersion("a", "000000aa", 11).value());
+            var tomb = reader.readVersion("a", "000000aa", 12);
+            assertNotNull(tomb);
+            assertEquals(12L, tomb.ts());
+            assertNull(tomb.value());
+            assertEquals("b1", reader.readVersion("a", "000000bb", 12).value());
+            assertEquals("a4", reader.readVersion("a", "000000aa", 13).value());
+            assertEquals("a5", reader.readVersion("a", "000000aa", 14).value());
+        }
+    }
+
+    @Test(timeout = 25000) public void skipBusyKeysSeparatesIdenticalKeyTimestampVersionsAndPreservesOrder() throws Exception {
+        try (var a = ReliveClient.openExisting(config, store);
+             var reader = ReliveClient.openExisting(config, store, true)) {
+            a.write("a", write(0, 1, 1));
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var forces = new AtomicInteger();
+            ForceChannel.beforeForce(a, "a", () -> {
+                if (forces.incrementAndGet() == 1) {
+                    entered.countDown();
+                    await(release);
+                }
+            });
+            try (var queue = new AsyncWriter(List.of(a), "a", 32, 512, 256 * 1024, true)) {
+                var r0 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("00000099", 1, "aa")))).toCompletableFuture();
+                try {
+                    await(entered);
+                    // r1 and r2 share the exact same (key, ts); r2 must NOT coalesce into r1's batch
+                    // (avoiding cross-request Conflict failure) and r3 (same key, ts=21) must NOT jump ahead of r2.
+                    var r1 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000cc", 20, "c1")))).toCompletableFuture();
+                    var r2 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000cc", 20, "c1")))).toCompletableFuture();
+                    var r3 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000cc", 21, "c2")))).toCompletableFuture();
+                    var r4 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("000000dd", 20, "d1")))).toCompletableFuture();
+                    release.countDown();
+                    assertEquals(1, r0.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r1.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r2.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r3.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r4.get(3, TimeUnit.SECONDS).rows());
+                } finally {
+                    release.countDown();
+                }
+            }
+            // Batch 1: r0; Batch 2: r1 + r4 (independent dd bypasses skipped r2/r3); Batch 3: r2 + r3 (distinct ts 20 & 21!).
+            assertEquals(3, forces.get());
+            assertEquals("c1", reader.readVersion("a", "000000cc", 20).value());
+            assertEquals("c2", reader.readVersion("a", "000000cc", 21).value());
+            assertEquals("d1", reader.readVersion("a", "000000dd", 20).value());
+        }
+    }
 }
