@@ -58,6 +58,16 @@ public class AsyncWriterTest {
                 assertEquals(0, a.stats().writes());
             }
         }
+        // Minimum legal maxRecordBytes (64 KiB) must still accept the 3-arg default combineBytes (64 KiB).
+        var minRecord = new ReliveClientConfig(temp.newFolder("min-rec").toPath(), "testmin", List.of("a"),
+                config.metastore(), 12, 500, 64 * 1024, ReliveClientConfig.DEFAULT_SEGMENT_BYTES,
+                ReliveClientConfig.DEFAULT_SEGMENT_ROWS, 30000, 64 << 20, 256 * 1024, null,
+                ReliveClientConfig.Maintenance.DEFAULTS);
+        ReliveClient.initialize(minRecord, store);
+        try (var minClient = ReliveClient.openExisting(minRecord, store);
+             var minQueue = new AsyncWriter(List.of(minClient), "a", 8)) {
+            assertNotNull(minQueue);
+        }
     }
 
     @Test(timeout = 25000) public void separateWritersShareWorkButSerializeRepeatedKeys() throws Exception {

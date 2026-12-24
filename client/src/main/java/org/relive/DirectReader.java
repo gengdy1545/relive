@@ -19,7 +19,7 @@ final class DirectReader implements AutoCloseable {
     private final FileChannel channel;
     private final int block;
     private final CfsIo io;
-    private ByteBuffer buffer;
+    private volatile ByteBuffer buffer;
 
     record Tail(byte[] bytes, long end) {}
 

@@ -64,8 +64,8 @@ public final class AsyncWriter implements AutoCloseable {
         this.shard = shard;
         var first = writers.get(0);
         maxRecordBytes = first.writerLimit(shard, first);
-        if (combineBytes < 1024 || combineBytes > maxRecordBytes - Integer.BYTES)
-            throw new IllegalArgumentException("combineBytes must be in 1024.." + (maxRecordBytes - Integer.BYTES));
+        if (combineBytes < 1024 || combineBytes > maxRecordBytes)
+            throw new IllegalArgumentException("combineBytes must be in 1024.." + maxRecordBytes);
         this.combineBytes = combineBytes;
         for (var client : writers) {
             client.writerLimit(shard, first);
