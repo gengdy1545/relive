@@ -143,6 +143,8 @@ Readers check file statistics as files are opened or decoded; flush checks every
 
 Clients share a byte-bounded cache of open files, decoded segment prefixes and SST blocks. Idle sealed segments and SSTs are evicted before growing segments. Query pins can exceed the budget; process statistics report the excess. Evicted segments are decoded again from their headers.
 
+With opt-in `-Drelive.experimental.dropLevel1Bloom=true`, level-1 SST opens still read and CRC-verify the entire directory (including its Bloom filter length), then discard the in-memory Bloom word array and exclude its weight from `ReadCache`. Level-0 SSTs always retain their Bloom filters, and the on-disk SST format is unchanged. Point lookups on a Bloom-less disjoint L1 run skip the Bloom check and probe the single candidate block via the sparse block directory, which keeps L1 directories resident and expands block cache headroom at the cost of one block read per cold in-range absent key.
+
 An S3 directory can outlive the client that opened it. A second client reading
 the same bucket and prefix shares the directory and cached blocks. On a block
 miss it uses its own connection and sends the original ETag in `If-Match`.

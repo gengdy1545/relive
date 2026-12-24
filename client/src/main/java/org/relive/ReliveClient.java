@@ -49,6 +49,7 @@ public final class ReliveClient implements AutoCloseable {
     private final ReliveClientConfig config;
     private final boolean batchPoints = Boolean.getBoolean("relive.experimental.batchPoints");
     private final boolean openingPoints = Boolean.getBoolean("relive.experimental.openingPoints");
+    private final boolean dropLevel1Bloom;
     private final MetaStore metadata;
     private final Path directory;
     private final UUID storageId;
@@ -223,10 +224,17 @@ public final class ReliveClient implements AutoCloseable {
     /** Opens the catalog using owned storage connections; closes them if opening fails. */
     static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly)
             throws IOException {
+        return openExisting(config, metadata, objects, readOnly, ReadCache.shared(config.readCacheBytes()),
+                Boolean.getBoolean("relive.experimental.dropLevel1Bloom"));
+    }
+
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly,
+                                     ReadCache cache, boolean dropLevel1Bloom) throws IOException {
         try {
             var catalog = metadata.catalog(config.index()).orElseThrow(() ->
                     new IOException("Missing index catalog: " + config.index()));
-            var client = new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(), objects, readOnly);
+            var client = new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(),
+                    objects, readOnly, cache, dropLevel1Bloom);
             if (!readOnly) client.primeWriters();
             return client;
         } catch (IOException | RuntimeException error) {
@@ -237,7 +245,7 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     private ReliveClient(ReliveClientConfig config, MetaStore metadata, Path directory, UUID storageId, ObjectStore objects,
-                         boolean readOnly) {
+                         boolean readOnly, ReadCache cache, boolean dropLevel1Bloom) {
         this.config = config;
         this.metadata = metadata;
         this.directory = directory;
@@ -245,10 +253,11 @@ public final class ReliveClient implements AutoCloseable {
         this.layoutLocation = metadata.location();
         this.objects = objects;
         this.readOnly = readOnly;
+        this.dropLevel1Bloom = dropLevel1Bloom;
         this.mount = mount(directory);
         // Readers on this host compare the suffix with their own to find writers that share their page cache.
         this.owner = "client-" + clientId + (mount == null ? "" : "@" + mount);
-        this.cache = ReadCache.shared(config.readCacheBytes());
+        this.cache = cache;
         LayoutCache.limit(config.reads().layoutCacheBytes());
     }
 
@@ -792,7 +801,8 @@ public final class ReliveClient implements AutoCloseable {
                     throw new IOException("Published SST is unavailable: " + ref.id(), unavailable);
             }
         }
-        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening, ref.tailBytes());
+        boolean retainBloom = !(dropLevel1Bloom && ref.level() == 1);
+        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening, ref.tailBytes(), retainBloom);
         // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
         input.opening = false;
         try {
