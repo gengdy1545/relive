@@ -141,6 +141,12 @@ Readers check file statistics as files are opened or decoded; flush checks every
 
 Clients share a byte-bounded cache of open files, decoded segment prefixes and SST blocks. Idle sealed segments and SSTs are evicted before growing segments. Query pins can exceed the budget; process statistics report the excess. Evicted segments are decoded again from their headers.
 
+An S3 directory can outlive the client that opened it. A second client reading
+the same bucket and prefix shares the directory and cached blocks. On a block
+miss it uses its own connection and sends the original ETag in `If-Match`.
+The borrowed reader checks the returned version and object length. A mismatch
+fails the read. Reusing the directory requires no additional HEAD or GET.
+
 For foreground SST input, `Stats.timings()` and `Stats.fineTimings()` expose three stages under
 each of the `level0_` and `level1_` prefixes.
 

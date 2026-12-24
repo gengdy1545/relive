@@ -23,7 +23,7 @@ final class S3ObjectStore implements ObjectStore {
     private final S3Client client;
     private final String bucket, prefix;
 
-    private S3ObjectStore(S3Client client, String bucket, String prefix) {
+    S3ObjectStore(S3Client client, String bucket, String prefix) {
         this.client = client;
         this.bucket = bucket;
         this.prefix = prefix;
@@ -77,10 +77,23 @@ final class S3ObjectStore implements ObjectStore {
      */
     @Override public SortedRun.Input open(String name, long expectedBytes) throws IOException {
         if (expectedBytes < 1) throw new IOException("Invalid object length");
+        return input(name, expectedBytes, null);
+    }
+
+    private SortedRun.Input input(String name, long expectedBytes, String pinnedVersion) {
         return new SortedRun.Input() {
-            private volatile String etag;
+            private volatile String etag = pinnedVersion;
 
             @Override public long size() { return expectedBytes; }
+
+            @Override public SortedRun.Input forReader(ObjectStore objects) throws IOException {
+                if (objects == S3ObjectStore.this) return this;
+                // A shared directory can outlive its opener. Never switch the connection under another reader.
+                if (!(objects instanceof S3ObjectStore reader) || !bucket.equals(reader.bucket)
+                        || !prefix.equals(reader.prefix) || etag == null)
+                    throw new IOException("Cannot reuse S3 directory for " + name);
+                return reader.input(name, expectedBytes, etag);
+            }
 
             @Override public ByteBuffer read(int length, long position) throws IOException {
                 if (length < 0 || position < 0 || position > expectedBytes - length)
@@ -92,10 +105,13 @@ final class S3ObjectStore implements ObjectStore {
                     r.bucket(bucket).key(key(name)).range(range);
                     if (expected != null) r.ifMatch(expected);
                 })) {
-                    if (expected == null) bind(response.response().eTag(), response.response().contentRange());
-                    byte[] bytes = response.readNBytes(length);
-                    if (bytes.length != length || response.read() != -1)
-                        throw new IOException("Truncated object range of " + name);
+                    // A borrowed input starts with the directory's ETag, even on its first request.
+                    if (expected == null || pinnedVersion != null)
+                        bind(response.response().eTag(), response.response().contentRange());
+                    // The range size is known. Fill the final buffer without assembling temporary chunks.
+                    byte[] bytes = new byte[length];
+                    if (response.readNBytes(bytes, 0, length) != length || response.read() != -1)
+                        throw new IOException("Incorrect object range length for " + name);
                     return ByteBuffer.wrap(bytes);
                 } catch (SdkException error) {
                     throw new IOException("Cannot read object " + name, error);
@@ -104,7 +120,8 @@ final class S3ObjectStore implements ObjectStore {
 
             private synchronized void bind(String version, String contentRange) throws IOException {
                 int slash = contentRange == null ? -1 : contentRange.lastIndexOf('/');
-                if (version == null || slash < 0 || !contentRange.substring(slash + 1).equals(Long.toString(expectedBytes)))
+                if (version == null || version.isBlank() || slash < 0
+                        || !contentRange.substring(slash + 1).equals(Long.toString(expectedBytes)))
                     throw new IOException("Object differs from its layout: " + name);
                 if (etag == null) etag = version;
                 else if (!etag.equals(version)) throw new IOException("Object changed while it was read: " + name);

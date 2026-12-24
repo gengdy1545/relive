@@ -760,7 +760,7 @@ public final class ReliveClient implements AutoCloseable {
         private SortedRun open(Layout.Run ref, SortedRun.Opening opening) throws IOException {
             var pin = cache.pin(new CacheKey(storageId, runKey(ref)), SortedRun.class, () -> openRun(ref, opening));
             synchronized (pins) { pins.add(pin); }
-            return pin.get();
+            return ref.level() == 1 ? pin.get().forReader(objects) : pin.get();
         }
 
         @Override public void close() {
@@ -819,6 +819,18 @@ public final class ReliveClient implements AutoCloseable {
             this.timings = timings;
             this.objectIo = objectIo;
             if (objectIo != null) objectIo.opening();
+        }
+
+        private RunInput(RunInput source, SortedRun.Input view) {
+            input = view;
+            timings = source.timings;
+            objectIo = source.objectIo;
+            opening = false;
+        }
+
+        @Override public SortedRun.Input forReader(ObjectStore objects) throws IOException {
+            var view = input.forReader(objects);
+            return view == input ? this : new RunInput(this, view);
         }
 
         @Override public long size() throws IOException {

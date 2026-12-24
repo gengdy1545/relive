@@ -40,6 +40,8 @@ final class SortedRun implements ReadCache.Resource {
     interface Input extends AutoCloseable {
         long size() throws IOException;
         ByteBuffer read(int length, long offset) throws IOException;
+        /** A borrowed view for this query, with no separately owned resources. */
+        default Input forReader(ObjectStore objects) throws IOException { return this; }
         @Override void close() throws IOException;
     }
     private static final int BLOCK_BYTES = 16 * 1024, BLOOM_BITS_PER_KEY = 32, BLOOM_PROBES = 11, TAIL_BYTES = 64 * 1024;
@@ -99,6 +101,30 @@ final class SortedRun implements ReadCache.Resource {
 
     SortedRun(Input input) throws IOException { this(input, null, null, 0); }
 
+    /** Keep the pinned directory and block identities, but use the querying client's transport. */
+    SortedRun forReader(ObjectStore objects) throws IOException {
+        var view = input.forReader(objects);
+        return view == input ? this : new SortedRun(this, view);
+    }
+
+    private SortedRun(SortedRun source, Input view) {
+        input = view;
+        cache = source.cache;
+        identity = source.identity;
+        readAheadBlocks = source.readAheadBlocks;
+        size = source.size;
+        blockOffsets = source.blockOffsets;
+        blockLengths = source.blockLengths;
+        firstOrdinals = source.firstOrdinals;
+        firstKeys = source.firstKeys;
+        firstTimestamps = source.firstTimestamps;
+        bloom = source.bloom;
+        count = source.count;
+        minimumTimestamp = source.minimumTimestamp;
+        maximumTimestamp = source.maximumTimestamp;
+        weight = source.weight;
+    }
+
     /**
      * Blocks read by this run are shared through {@code cache} under its identity, and a cursor moving through
      * consecutive blocks fetches up to {@code readAheadBytes} of them with one read.
@@ -136,16 +162,17 @@ final class SortedRun implements ReadCache.Resource {
             footer.get(marker);
             if (!Arrays.equals(marker, MAGIC) || directory < 8 || length < 16 || directory + length != size - 24)
                 throw new IOException("Invalid sorted file footer");
-            byte[] entries = new byte[length];
+            ByteBuffer bytes;
             if (directory >= tailStart) {
-                System.arraycopy(end, (int) (directory - tailStart), entries, 0, length);
+                // Parse in place, excluding any opening blocks before the directory and the footer after it.
+                bytes = ByteBuffer.wrap(end, (int) (directory - tailStart), length);
             } else {
                 int head = (int) (tailStart - directory);
-                read(head, directory).get(entries, 0, head);
-                System.arraycopy(end, 0, entries, head, length - head);
+                bytes = ByteBuffer.allocate(length);
+                bytes.put(read(head, directory)).put(end, 0, length - head).flip();
             }
-            if (crc(entries, 0, length) != checksum) throw new IOException("Sorted file directory checksum failed");
-            ByteBuffer bytes = ByteBuffer.wrap(entries);
+            if (crc(bytes.array(), bytes.position(), length) != checksum)
+                throw new IOException("Sorted file directory checksum failed");
             int blocks = bytes.getInt();
             if (blocks < 0 || blocks > length / 20) throw new IOException("Invalid sorted block count");
             blockOffsets = new long[blocks];
