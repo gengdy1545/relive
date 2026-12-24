@@ -17,8 +17,11 @@ import java.util.concurrent.CompletionStage;
  */
 public final class AsyncWriter implements AutoCloseable {
     public static final int CAPACITY = 64;
+    public static final int MAX_QUEUE_ROWS = 4096;
     private static final int COMBINE_BYTES = 64 * 1024;
-    private final int maxBatchRows, maxRecordBytes;
+    private static final int MAX_KEY_SKIP_SCAN = 64;
+    private final int maxBatchRows, queueRowLimit, combineBytes, maxRecordBytes;
+    private final boolean skipBusyKeys;
     private final String shard;
     private final List<Thread> workers = new ArrayList<>();
     private final ArrayDeque<Pending> queue = new ArrayDeque<>();
@@ -36,15 +39,34 @@ public final class AsyncWriter implements AutoCloseable {
      * The limit (1..64) bounds opportunistic combining. A larger caller request runs alone.
      */
     public AsyncWriter(List<ReliveClient> clients, String shard, int maxBatchRows) throws IOException {
+        this(clients, shard, maxBatchRows,
+                Integer.getInteger("relive.experimental.asyncQueueRows", CAPACITY),
+                Integer.getInteger("relive.experimental.asyncCombineBytes", COMBINE_BYTES),
+                Boolean.getBoolean("relive.experimental.asyncSkipBusyKeys"));
+    }
+
+    /**
+     * Explicit queue capacity, combined payload cap and non-conflicting key-skip control.
+     * Per-key admission order and force-before-ACK are preserved across all settings.
+     */
+    public AsyncWriter(List<ReliveClient> clients, String shard, int maxBatchRows,
+                       int queueRowLimit, int combineBytes, boolean skipBusyKeys) throws IOException {
         var writers = List.copyOf(clients);
         if (writers.isEmpty() || new HashSet<>(writers).size() != writers.size())
             throw new IllegalArgumentException("Expected distinct writers");
         if (maxBatchRows < 1 || maxBatchRows > CAPACITY)
             throw new IllegalArgumentException("maxBatchRows must be in 1.." + CAPACITY);
+        if (queueRowLimit < maxBatchRows || queueRowLimit > MAX_QUEUE_ROWS)
+            throw new IllegalArgumentException("queueRowLimit must be in " + maxBatchRows + ".." + MAX_QUEUE_ROWS);
         this.maxBatchRows = maxBatchRows;
+        this.queueRowLimit = queueRowLimit;
+        this.skipBusyKeys = skipBusyKeys;
         this.shard = shard;
         var first = writers.get(0);
         maxRecordBytes = first.writerLimit(shard, first);
+        if (combineBytes < 1024 || combineBytes > maxRecordBytes - Integer.BYTES)
+            throw new IllegalArgumentException("combineBytes must be in 1024.." + (maxRecordBytes - Integer.BYTES));
+        this.combineBytes = combineBytes;
         for (var client : writers) {
             client.writerLimit(shard, first);
             var worker = new Thread(() -> consume(client), "relive-async-" + workers.size());
@@ -83,7 +105,7 @@ public final class AsyncWriter implements AutoCloseable {
             while (true) {
                 if (failure != null) throw new IOException("Asynchronous write failed", failure);
                 if (closing) throw new IOException("Writer closed");
-                if (rows == 0 || (rows + pending.size() <= CAPACITY
+                if (rows == 0 || (rows + pending.size() <= queueRowLimit
                         && bytes + size <= maxRecordBytes - Integer.BYTES)) break;
                 if (workers.contains(Thread.currentThread()))
                     throw new IOException("Cannot wait for admission on a writer thread");
@@ -102,27 +124,72 @@ public final class AsyncWriter implements AutoCloseable {
         return pending.result().minimalCompletionStage();
     }
 
-    private boolean blocked(Pending request) {
-        for (var row : request.write().rows()) if (busy.contains(row.key())) return true;
+    private static boolean overlaps(Pending request, Set<String> keys) {
+        for (var row : request.write().rows()) if (keys.contains(row.key())) return true;
         return false;
+    }
+
+    private boolean blocked(Pending request) {
+        return overlaps(request, busy);
     }
 
     /** The same lock protects admission, FIFO selection and ownership of every in-flight key. */
     private synchronized List<Pending> take() throws InterruptedException {
-        while (queue.isEmpty() || blocked(queue.getFirst())) {
+        if (!skipBusyKeys) {
+            while (queue.isEmpty() || blocked(queue.getFirst())) {
+                if (closing && queue.isEmpty()) return List.of();
+                wait();
+            }
+            var group = new ArrayList<Pending>();
+            int count = 0, payload = Integer.BYTES;
+            while (!queue.isEmpty()) {
+                var next = queue.getFirst();
+                if (!group.isEmpty() && (count + next.size() > maxBatchRows
+                        || payload + next.bytes() > combineBytes || blocked(next))) break;
+                group.add(queue.removeFirst());
+                count += next.size();
+                payload += next.bytes();
+                for (var row : next.write().rows()) busy.add(row.key());
+            }
+            return group;
+        }
+        while (true) {
             if (closing && queue.isEmpty()) return List.of();
+            var group = selectUnblocked();
+            if (!group.isEmpty()) return group;
             wait();
         }
+    }
+
+    /**
+     * Scans a bounded FIFO prefix so independent writes can run on idle writers while a busy key is
+     * in flight. Every key of every skipped request is added to {@code skipped} so transitive
+     * dependencies across multi-key writes are never reordered.
+     */
+    private List<Pending> selectUnblocked() {
         var group = new ArrayList<Pending>();
-        int count = 0, payload = Integer.BYTES;
-        while (!queue.isEmpty()) {
-            var next = queue.getFirst();
+        Set<String> skipped = null;
+        int count = 0, payload = Integer.BYTES, scanned = 0;
+        var iterator = queue.iterator();
+        while (iterator.hasNext() && scanned < MAX_KEY_SKIP_SCAN) {
+            var next = iterator.next();
+            scanned++;
+            if (blocked(next) || (skipped != null && overlaps(next, skipped))) {
+                if (skipped == null) skipped = new HashSet<>();
+                for (var row : next.write().rows()) skipped.add(row.key());
+                continue;
+            }
             if (!group.isEmpty() && (count + next.size() > maxBatchRows
-                    || payload + next.bytes() > COMBINE_BYTES || blocked(next))) break;
-            group.add(queue.removeFirst());
+                    || payload + next.bytes() > combineBytes)) {
+                // Preserve FIFO progress once the batch budget is reached instead of starving larger requests.
+                break;
+            }
+            iterator.remove();
+            group.add(next);
             count += next.size();
             payload += next.bytes();
             for (var row : next.write().rows()) busy.add(row.key());
+            if (count >= maxBatchRows || payload >= combineBytes) break;
         }
         return group;
     }

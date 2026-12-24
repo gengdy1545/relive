@@ -83,9 +83,13 @@ It never waits to fill a batch. Use `group_commit.max_wait_us: 0` to avoid an ad
 inside the client. A larger valid caller request goes in one call by itself.
 
 `submit(write)` can block before admission. The queue counts waiting and executing work together,
-up to 64 input rows and one record's encoded row budget. A single larger request can enter an
-empty queue within the normal record limits. Bound upstream producers separately. Requests that
-share a key run in admission order. A busy key at the head can delay later requests. Other keys
+up to 64 input rows by default (or an explicit queue row limit up to 4,096 via constructor or
+`-Drelive.experimental.asyncQueueRows`, with combined payload cap via `-Drelive.experimental.asyncCombineBytes`)
+and one record's encoded row budget. A single larger request can enter an empty queue within the normal
+record limits. Bound upstream producers separately. Requests that share a key run in admission order.
+By default a busy key at the head delays later requests; enabling `-Drelive.experimental.asyncSkipBusyKeys=true`
+(or the explicit constructor flag) scans a bounded FIFO prefix so independent writes run on idle writers while
+tracking all keys of skipped requests to preserve transitive per-key ordering across multi-key writes. Other keys
 can complete out of order. Callers still coordinate transaction boundaries and wait for every
 required write before issuing a snapshot read.
 

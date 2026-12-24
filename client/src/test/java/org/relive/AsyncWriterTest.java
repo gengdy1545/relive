@@ -206,4 +206,142 @@ public class AsyncWriterTest {
             assertEquals(1, a.stats().writes());
         }
     }
+
+    @Test(timeout = 25000) public void skipBusyKeysBypassesBlockedHeadWhilePreservingTransitivePerKeyOrder() throws Exception {
+        try (var a = ReliveClient.openExisting(config, store);
+             var b = ReliveClient.openExisting(config, store);
+             var reader = ReliveClient.openExisting(config, store, true)) {
+            a.write("a", write(0, 1, 1));
+            b.write("a", write(1, 1, 1));
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var forces = new AtomicInteger();
+            ForceChannel.Action gate = () -> {
+                if (forces.incrementAndGet() == 1) {
+                    entered.countDown();
+                    await(release);
+                }
+            };
+            ForceChannel.beforeForce(a, "a", gate);
+            ForceChannel.beforeForce(b, "a", gate);
+
+            // Key "0000000a" is held in flight on one writer; the other writer remains free.
+            try (var queue = new AsyncWriter(List.of(a, b), "a", 8, 512, 256 * 1024, true)) {
+                var r0 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("0000000a", 1, "aa")))).toCompletableFuture();
+                try {
+                    await(entered);
+                    // R1(A), R2(A,B), R3(B,C), R4(C) are transitively blocked behind A;
+                    // R5(D) and R7(E) are independent and must bypass the blocked head immediately.
+                    var r1 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("0000000a", 2, "a2")))).toCompletableFuture();
+                    var r2 = queue.submit(new Protocol.Write(List.of(
+                            new Protocol.Mutation("0000000a", 3, "a3"),
+                            new Protocol.Mutation("0000000b", 3, "b3")))).toCompletableFuture();
+                    var r3 = queue.submit(new Protocol.Write(List.of(
+                            new Protocol.Mutation("0000000b", 4, "b4"),
+                            new Protocol.Mutation("0000000c", 4, "c4")))).toCompletableFuture();
+                    var r4 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("0000000c", 5, "c5")))).toCompletableFuture();
+                    var r5 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("0000000d", 6, "d6")))).toCompletableFuture();
+                    var r7 = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("0000000e", 7, "e7")))).toCompletableFuture();
+
+                    // Independent writes finish while writer holding key A is still stalled in force.
+                    assertEquals(1, r5.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r7.get(3, TimeUnit.SECONDS).rows());
+                    assertFalse("r0 still in force", r0.isDone());
+                    assertFalse("r1 blocked on A", r1.isDone());
+                    assertFalse("r2 blocked on A", r2.isDone());
+                    assertFalse("r3 transitively blocked on B from r2", r3.isDone());
+                    assertFalse("r4 transitively blocked on C from r3", r4.isDone());
+
+                    release.countDown();
+                    assertEquals(1, r0.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r1.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(2, r2.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(2, r3.get(3, TimeUnit.SECONDS).rows());
+                    assertEquals(1, r4.get(3, TimeUnit.SECONDS).rows());
+                } finally {
+                    release.countDown();
+                }
+            }
+            assertEquals("aa", reader.readVersion("a", "0000000a", 1).value());
+            assertEquals("a2", reader.readVersion("a", "0000000a", 2).value());
+            assertEquals("a3", reader.readVersion("a", "0000000a", 3).value());
+            assertEquals("b3", reader.readVersion("a", "0000000b", 3).value());
+            assertEquals("b4", reader.readVersion("a", "0000000b", 4).value());
+            assertEquals("c4", reader.readVersion("a", "0000000c", 4).value());
+            assertEquals("c5", reader.readVersion("a", "0000000c", 5).value());
+            assertEquals("d6", reader.readVersion("a", "0000000d", 6).value());
+            assertEquals("e7", reader.readVersion("a", "0000000e", 7).value());
+        }
+    }
+
+    @Test(timeout = 25000) public void decoupledQueueCapacityAllowsLargeBurstAndSlowForceIsolation() throws Exception {
+        try (var a = ReliveClient.openExisting(config, store);
+             var b = ReliveClient.openExisting(config, store)) {
+            a.write("a", write(0, 1, 1));
+            b.write("a", write(1, 1, 1));
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var forces = new AtomicInteger();
+            ForceChannel.Action gate = () -> {
+                if (forces.incrementAndGet() == 1) {
+                    entered.countDown();
+                    await(release);
+                }
+            };
+            ForceChannel.beforeForce(a, "a", gate);
+            ForceChannel.beforeForce(b, "a", gate);
+
+            try (var queue = new AsyncWriter(List.of(a, b), "a", 32, 512, 256 * 1024, true)) {
+                // First writer stalls on a 100-row HyBench-scale write (> old CAPACITY=64).
+                var slow = queue.submit(write(10, 100, 2)).toCompletableFuture();
+                try {
+                    await(entered);
+                    // Another 100-row write + 15 independent singletons must admit & finish without draining slow.
+                    var secondLarge = queue.submit(write(200, 100, 2)).toCompletableFuture();
+                    var followers = new ArrayList<CompletableFuture<Protocol.Ack>>();
+                    for (int i = 0; i < 15; i++) followers.add(queue.submit(write(400 + i, 1, 2)).toCompletableFuture());
+                    assertEquals(100, secondLarge.get(3, TimeUnit.SECONDS).rows());
+                    for (var f : followers) assertEquals(1, f.get(3, TimeUnit.SECONDS).rows());
+                    assertFalse("Slow writer still isolated in force", slow.isDone());
+                    release.countDown();
+                    assertEquals(100, slow.get(3, TimeUnit.SECONDS).rows());
+                } finally {
+                    release.countDown();
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 25000) public void failedForceWhileSkippingFailsQueuedRequestsCleanly() throws Exception {
+        try (var a = ReliveClient.openExisting(config, store);
+             var b = ReliveClient.openExisting(config, store)) {
+            a.write("a", write(0, 1, 1));
+            b.write("a", write(1, 1, 1));
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var forces = new AtomicInteger();
+            ForceChannel.Action gate = () -> {
+                if (forces.incrementAndGet() == 1) {
+                    entered.countDown();
+                    await(release);
+                    throw new IOException("Injected force error during skip");
+                }
+            };
+            ForceChannel.beforeForce(a, "a", gate);
+            ForceChannel.beforeForce(b, "a", gate);
+
+            var queue = new AsyncWriter(List.of(a, b), "a", 8, 512, 256 * 1024, true);
+            var first = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("00000010", 1, "aa")))).toCompletableFuture();
+            try {
+                await(entered);
+                var blocked = queue.submit(new Protocol.Write(List.of(new Protocol.Mutation("00000010", 2, "bb")))).toCompletableFuture();
+                release.countDown();
+                assertTrue(assertThrows(ExecutionException.class, () -> first.get(3, TimeUnit.SECONDS)).getCause() instanceof IOException);
+                assertTrue(assertThrows(ExecutionException.class, () -> blocked.get(3, TimeUnit.SECONDS)).getCause() instanceof IOException);
+            } finally {
+                release.countDown();
+                assertThrows(IOException.class, queue::close);
+            }
+        }
+    }
 }
