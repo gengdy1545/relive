@@ -1154,4 +1154,333 @@ public class MaintenanceTest {
         assertTrue(layout().level0().isEmpty());
         verify(config, expected, 120);
     }
+
+    @Test public void localParallelLowerSplitsRangesPreservesSnapshotsAndBoundsTempFiles() throws Exception {
+        var tempDir = temporary.newFolder("lower-parallel-ok").toPath();
+        var peakTemp = new java.util.concurrent.atomic.AtomicInteger();
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public void put(String key, Path file) throws IOException {
+                try (var list = java.nio.file.Files.list(tempDir)) {
+                    peakTemp.accumulateAndGet((int) list.count(), Math::max);
+                }
+                try { Thread.sleep(15); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        objects = asyncObjects;
+        var limits = settings(1, 1 << 16, 1, 4);
+        var config = config(limits);
+        var random = new Random(801);
+        var expected = write(2, 180, 0, random, config);
+        assertNull(Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0).failure());
+        assertTrue("need >= 4 L1 runs to split ranges, got " + layout().level1().size(), layout().level1().size() >= 4);
+        write(2, 120, 180, random, config).forEach((k, v) ->
+                expected.computeIfAbsent(k, ignored -> new TreeMap<>()).putAll(v));
+
+        MaintenanceDispatch.localMinRangeBytesOverride = 32 * 1024L;
+        try {
+            var report = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+            assertNull(report.toString(), report.failure());
+            var lower = report.tasks().stream().filter(t -> "lower".equals(t.kind())).findFirst().orElseThrow();
+            assertTrue("expected worker_tasks >= 2, phases=" + lower.phases(),
+                    lower.phases().getOrDefault("worker_tasks", 0L) >= 2L);
+            assertTrue("expected local_concurrency >= 2, phases=" + lower.phases(),
+                    lower.phases().getOrDefault("local_concurrency", 0L) >= 2L);
+            assertTrue("peak temp files must stay bounded (<= 16), was " + peakTemp.get(), peakTemp.get() <= 16);
+        } finally {
+            MaintenanceDispatch.localMinRangeBytesOverride = 0L;
+        }
+        assertTrue(layout().level0().isEmpty());
+        var l1 = layout().level1();
+        for (int i = 1; i < l1.size(); i++)
+            assertTrue("L1 outputs must remain strictly disjoint and sorted", l1.get(i - 1).upper().compareTo(l1.get(i).lower()) < 0);
+        try (var leftover = java.nio.file.Files.list(tempDir)) {
+            assertEquals("no temporary files may remain", List.of(), leftover.toList());
+        }
+        verify(config, expected, 300);
+    }
+
+    @Test public void localParallelLowerCancelsSiblingsAndCleansTempFilesOnFailureAndLeaseLoss() throws Exception {
+        var tempDir = temporary.newFolder("lower-parallel-fail").toPath();
+        var failAfter = new java.util.concurrent.atomic.AtomicInteger(0);
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public void put(String key, Path file) throws IOException {
+                if (failAfter.get() > 0 && failAfter.decrementAndGet() == 0)
+                    throw new IOException("injected parallel range failure");
+                try { Thread.sleep(15); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        objects = asyncObjects;
+        var limits = settings(1, 1 << 16, 1, 4);
+        var config = config(limits);
+        var random = new Random(802);
+        var expected = write(2, 160, 0, random, config);
+        assertNull(Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0).failure());
+        write(2, 80, 160, random, config).forEach((k, v) ->
+                expected.computeIfAbsent(k, ignored -> new TreeMap<>()).putAll(v));
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        var before = layout();
+        var retirementsBefore = store.retirements(shard);
+
+        MaintenanceDispatch.localMinRangeBytesOverride = 32 * 1024L;
+        try {
+            failAfter.set(2);
+            var failed = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+            assertTrue(String.valueOf(failed.failure()), failed.failure() != null
+                    && failed.failure().contains("injected parallel range failure"));
+            assertEquals(before, layout());
+            assertEquals(retirementsBefore, store.retirements(shard));
+            try (var leftover = java.nio.file.Files.list(tempDir)) {
+                assertEquals("no temporary files may remain after failure", List.of(), leftover.toList());
+            }
+
+            // Lease loss mid-lower must also abort without publishing or retiring anything.
+            failAfter.set(0);
+            store.beforeAppend = (target, event) -> {
+                if (!(event instanceof LayoutEvent.Lower)) return;
+                store.beforeAppend = null;
+                store.advance(1_000_000);
+                assertTrue(store.acquire(target, "rival", 60_000).isPresent());
+            };
+            var lost = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+            assertTrue(String.valueOf(lost.failure()), lost.failure() != null && lost.failure().contains("lease"));
+            assertEquals(before, layout());
+            assertEquals(retirementsBefore, store.retirements(shard));
+            try (var leftover = java.nio.file.Files.list(tempDir)) {
+                assertEquals("no temporary files may remain after lease loss", List.of(), leftover.toList());
+            }
+        } finally {
+            MaintenanceDispatch.localMinRangeBytesOverride = 0L;
+        }
+        verify(config, expected, 240);
+    }
+
+    @Test public void untouchedL1ZeroCopyPassThroughSkipsInternalGapsAndPreservesGcAndSnapshots() throws Exception {
+        var openedKeys = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+        var spyObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public SortedRun.Input open(String key, long bytes) throws IOException {
+                openedKeys.add(key);
+                return super.open(key, bytes);
+            }
+        };
+        objects = spyObjects;
+        // 64 KiB sstBytes -> minSkipBytes = 128 KiB. Create >= 8 disjoint L1 SSTs across keys 00000000..09ffffff.
+        var limits = settings(1, 1 << 16, 1, 4);
+        var config = config(limits);
+        var expected = new TreeMap<String, TreeMap<Long, String>>();
+        String payload = "aa".repeat(2500);
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            for (int band = 0; band < 10; band++) {
+                var batch = new ArrayList<Protocol.Mutation>();
+                for (int j = 0; j < 30; j++) {
+                    String key = String.format("%02x%06x", band * 16 + 1, j);
+                    batch.add(new Protocol.Mutation(key, 1L, payload));
+                    expected.computeIfAbsent(key, ignored -> new TreeMap<>()).put(1L, payload);
+                }
+                writer.write(batch);
+            }
+        }
+        var tempDir = temporary.newFolder("lower-skip-ok").toPath();
+        assertNull(Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0).failure());
+        var initialL1 = new ArrayList<>(layout().level1());
+        initialL1.sort(java.util.Comparator.comparing(Layout.Run::lower));
+        assertTrue("need >= 8 initial L1 runs, got " + initialL1.size(), initialL1.size() >= 8);
+        String firstKey = initialL1.get(0).lower();
+        String lastKey = initialL1.get(initialL1.size() - 1).upper();
+
+        // Write ONE wide L0 SST touching ONLY the very first and very last L1 runs (with a tombstone too).
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            writer.write(List.of(
+                    new Protocol.Mutation(firstKey, 2L, "bb".repeat(32)),
+                    new Protocol.Mutation(lastKey, 2L, null)));
+            expected.computeIfAbsent(firstKey, ignored -> new TreeMap<>()).put(2L, "bb".repeat(32));
+            expected.computeIfAbsent(lastKey, ignored -> new TreeMap<>()).put(2L, null);
+        }
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        assertEquals(1, layout().level0().size());
+
+        openedKeys.clear();
+        var report = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertNull(report.toString(), report.failure());
+        var lowerTask = report.tasks().stream().filter(t -> "lower".equals(t.kind())).findFirst().orElseThrow();
+        long skipped = lowerTask.phases().getOrDefault("skipped_l1_files", 0L);
+        assertTrue("expected >= 4 untouched interior L1 files skipped, phases=" + lowerTask.phases(), skipped >= 4);
+
+        var afterL1Ids = layout().level1().stream().map(Layout.Run::id).collect(java.util.stream.Collectors.toSet());
+        var retiredFiles = store.retirements(shard).stream().flatMap(r -> r.files().stream())
+                .collect(java.util.stream.Collectors.toSet());
+        int preservedUntouched = 0;
+        for (int i = 1; i < initialL1.size() - 1; i++) {
+            var run = initialL1.get(i);
+            if (afterL1Ids.contains(run.id())) {
+                preservedUntouched++;
+                assertFalse("skipped L1 must never be opened from ObjectStore: " + run.id(),
+                        openedKeys.contains(ReliveClient.objectName(storageId(), run.id())));
+                assertFalse("skipped L1 must never be marked retired: " + run.id(),
+                        retiredFiles.contains("l1:" + run.id()));
+            }
+        }
+        assertEquals(skipped, preservedUntouched);
+
+        // Verify GC plan & collect report zero "referenced file" conflicts on skipped L1 files.
+        var planReport = Maintenance.runOnce(config,
+                new Maintenance.Options(List.of("a"), tempDir, false, false, false, true, false),
+                store, objects).get(0);
+        assertNull("GC plan must succeed cleanly after skipped-L1 lower: " + planReport, planReport.failure());
+        assertEquals("no retired file may still be referenced by layout", 0, planReport.collection().referenced());
+        var gc = Maintenance.runOnce(config,
+                new Maintenance.Options(List.of("a"), tempDir, false, false, false, false, true),
+                store, objects).get(0);
+        assertNull("GC collect must succeed cleanly after skipped-L1 lower: " + gc, gc.failure());
+        verify(config, expected, 2);
+    }
+
+    @Test public void untouchedL1PassThroughRejectsConcurrentEnvelopeMutationAndAbsorbsTinyIslands() throws Exception {
+        var limits = settings(1, 1 << 16, 1, 4);
+        var config = config(limits);
+        String payload = "cc".repeat(2500);
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            for (int band = 1; band <= 8; band++) {
+                var batch = new ArrayList<Protocol.Mutation>();
+                for (int j = 0; j < 30; j++)
+                    batch.add(new Protocol.Mutation(String.format("%02x%06x", band * 16, j), 1L, payload));
+                writer.write(batch);
+            }
+        }
+        var tempDir = temporary.newFolder("lower-skip-guard").toPath();
+        assertNull(Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0).failure());
+        var initialL1 = new ArrayList<>(layout().level1());
+        initialL1.sort(java.util.Comparator.comparing(Layout.Run::lower));
+        assertTrue("need >= 6 initial L1 runs, got " + initialL1.size(), initialL1.size() >= 6);
+
+        // Write a tiny 1-key L0 strictly BEFORE initialL1[0] and strictly AFTER initialL1[last]:
+        // anti-fragmentation must absorb initialL1[0] and initialL1[last] instead of creating tiny orphan L1 SSTs.
+        String tinyBefore = "00000001";
+        String tinyAfter = "ff000001";
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            writer.write(List.of(
+                    new Protocol.Mutation(tinyBefore, 2L, "11"),
+                    new Protocol.Mutation(tinyAfter, 2L, "22")));
+        }
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+
+        var raw = Maintenance.select(layout().level0(), layout().level1(), limits.lowerBatchBytes(), limits.lowerMaxInputBytes());
+        var planned = Maintenance.planLower(config.cfsRoot().resolve(storageId().toString()), raw, limits.sstBytes());
+        assertTrue("interior L1 runs should still be skipped", planned.skippedFiles() >= 2);
+        var replacedIds = planned.level1().stream().map(Layout.Run::id).collect(java.util.stream.Collectors.toSet());
+        assertTrue("boundary L1[0] must be absorbed to avoid tiny leading island", replacedIds.contains(initialL1.get(0).id()));
+        assertTrue("boundary L1[last] must be absorbed to avoid tiny trailing island",
+                replacedIds.contains(initialL1.get(initialL1.size() - 1).id()));
+
+        // Inject a concurrent L1 replacement inside the skipped gap before publish: predicate must reject it!
+        var skippedRun = initialL1.stream().filter(r -> !replacedIds.contains(r.id())).findFirst().orElseThrow();
+        var beforeLayout = layout();
+        store.beforeAppend = (target, event) -> {
+            if (!(event instanceof LayoutEvent.Lower)) return;
+            store.beforeAppend = null;
+            var replacement = new Layout.Run(UUID.randomUUID(), 1, skippedRun.bytes(), skippedRun.rows(),
+                    skippedRun.lower(), skippedRun.upper(), skippedRun.minTs(), skippedRun.maxTs());
+            var synthetic = new LayoutEvent.Lower(UUID.randomUUID(), UUID.randomUUID(), List.of(),
+                    List.of(skippedRun.id()), List.of(replacement), System.currentTimeMillis());
+            try {
+                var curHead = store.head(target);
+                store.append(target, curHead.generation(), synthetic, null);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        var rejected = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertTrue(String.valueOf(rejected.failure()), rejected.failure() != null
+                && rejected.failure().contains("Compaction inputs changed"));
+        assertEquals(beforeLayout.level0(), layout().level0());
+    }
+
+    @Test public void selectSplitsFifoBatchBeforeGapOrL1ExplosionButStillCoalescesContainedRuns() {
+        var l1 = new ArrayList<Layout.Run>();
+        for (int i = 0; i < 10; i++) {
+            String lo = String.format("%02x00", i * 16);
+            String hi = String.format("%02x99", i * 16);
+            l1.add(new Layout.Run(UUID.randomUUID(), 1, 1000, 10, lo, hi, 1, 1));
+        }
+        // Case A: [L0_t0, L0_t9] spans 8 gap L1s (8000 bytes > maxGap 2000) -> splits to [L0_t0].
+        var l0a = new Layout.Run(UUID.randomUUID(), 0, 100, 1, "0000", "0050", 2, 2);
+        var l0b = new Layout.Run(UUID.randomUUID(), 0, 100, 1, "9000", "9050", 2, 2);
+        var splitGap = Maintenance.select(List.of(l0a, l0b), l1, 500, 500, 2000, 100_000);
+        assertEquals(List.of(l0a), splitGap.level0());
+        assertEquals(1, splitGap.level1().size());
+
+        // Case B: [L0_narrow, L0_wide] exceeds maxTotalBytes (4000) -> splits before L0_wide.
+        var l0Wide = new Layout.Run(UUID.randomUUID(), 0, 100, 1, "0000", "9099", 2, 2);
+        var splitTotal = Maintenance.select(List.of(l0a, l0Wide), l1, 500, 500, 100_000, 4000);
+        assertEquals(List.of(l0a), splitTotal.level0());
+
+        // Case C: [L0_wide, L0_contained] adds 0 extra L1 bytes -> MUST stay coalesced in one batch!
+        var coalesced = Maintenance.select(List.of(l0Wide, l0a), l1, 500, 500, 2000, 4000);
+        assertEquals(List.of(l0Wide, l0a), coalesced.level0());
+    }
+
+    @Test public void sizeAwareSoftDeadlineSkipsOversizedNextLowerWhileAllowingColdStart() throws Exception {
+        var config = config(settings(1, 1 << 16, 1, 4));
+        // Seed >= 6 L1 runs in key bands 10..60.
+        String payload = "dd".repeat(2500);
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            for (int band = 1; band <= 6; band++) {
+                var batch = new ArrayList<Protocol.Mutation>();
+                for (int j = 0; j < 30; j++)
+                    batch.add(new Protocol.Mutation(String.format("%02x%06x", band * 16, j), 1L, payload));
+                writer.write(batch);
+            }
+        }
+        var tempDir = temporary.newFolder("lower-size-deadline").toPath();
+        assertNull(Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0).failure());
+        assertTrue("need >= 6 L1 runs, got " + layout().level1().size(), layout().level1().size() >= 6);
+
+        // Flush L0 #1 (tiny, outside L1 in band 00 -> 0 L1 overlap) then L0 #2 (touches ALL 6 L1 bands!).
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            writer.write(List.of(new Protocol.Mutation("00000001", 2L, "11")));
+        }
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        long smallL0Bytes = layout().level0().get(0).bytes();
+        try (var writer = new SealedFixtureWriter(storage(), store, shard, config.segmentBytes())) {
+            var wide = new ArrayList<Protocol.Mutation>();
+            for (int band = 1; band <= 6; band++) wide.add(new Protocol.Mutation(String.format("%02x000000", band * 16), 2L, "22"));
+            writer.write(wide);
+        }
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        assertEquals(2, layout().level0().size());
+
+        // Each put sleeps 200 ms. Small L0 #1 (1 output, ~300ms) runs fast; next L0 #2 is ~10x larger (~3000ms).
+        // With maxRuntime=1200ms, size-aware estimator predicts L0 #2 will exceed remaining ~900ms and stops cleanly!
+        objects = new MemoryObjectStore() {
+            { objects.putAll(MaintenanceTest.this.objects.objects); }
+            @Override public void put(String key, Path file) throws IOException {
+                try { Thread.sleep(250); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        var tight = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 1, 1L << 20,
+                1, 1L << 40, smallL0Bytes, 1 << 16, 1, 1_200, 60_000, 0, smallL0Bytes);
+        var report = Maintenance.runOnce(config(tight), Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertNull("size-aware soft deadline must stop before oversized L0 #2: " + report, report.failure());
+        assertEquals("only L0 #1 should complete in tight round", 1, report.tasks().size());
+        assertEquals(1, layout().level0().size());
+        assertEquals(layout().generation(), store.head(shard).checkpoint());
+
+        // Cold-start anti-livelock: in the next fresh round (lowersCompleted == 0), oversized L0 #2 MUST be attempted
+        // and complete cleanly when given enough budget!
+        var nextRound = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 1, 1L << 20,
+                1, 1L << 40, 1L << 30, 1 << 16, 1, 15_000, 60_000, 0, 1L << 30);
+        var report2 = Maintenance.runOnce(config(nextRound), Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertNull(report2.toString(), report2.failure());
+        assertTrue(layout().level0().isEmpty());
+    }
 }

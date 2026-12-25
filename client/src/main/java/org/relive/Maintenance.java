@@ -170,7 +170,9 @@ public final class Maintenance {
                     long maxRuntimeNanos = TimeUnit.MILLISECONDS.toNanos(config.maintenance().maxRuntimeMillis());
                     long checkpointReserve = options.checkpoint()
                             ? Math.min(TimeUnit.SECONDS.toNanos(5), maxRuntimeNanos / 10) : 0L;
-                    long maxFlushNanos = 0, maxLowerNanos = 0;
+                    long maxFlushNanos = 0;
+                    int lowersCompleted = 0;
+                    double maxLowerNanosPerWorkByte = 0.0;
                     while (progress && deadline - System.nanoTime() > 0) {
                         layout = layouts.fresh();
                         long remaining = deadline - System.nanoTime();
@@ -180,10 +182,27 @@ public final class Maintenance {
                             tasks.add(flush(layouts, storageId, held, layout));
                             maxFlushNanos = Math.max(maxFlushNanos, System.nanoTime() - started);
                         } else if (options.lower() && objects != null && shouldLower(layout)) {
-                            if (!tasks.isEmpty() && remaining < checkpointReserve + maxLowerNanos) break;
+                            var selection = selectAndPlanLower(storageId, layout);
+                            int expectedWorkers = MaintenanceDispatch.expectedLocalWorkers(dispatch, config, objects, selection);
+                            long effectiveBytes = selection.effectiveInputBytes();
+                            double speedup = effectiveSpeedup(expectedWorkers);
+                            if (lowersCompleted > 0) {
+                                long est = (long) Math.ceil(effectiveBytes * maxLowerNanosPerWorkByte / speedup * 1.15);
+                                if (remaining < checkpointReserve + est) break;
+                            } else if (!tasks.isEmpty() && remaining < maxRuntimeNanos / 2) {
+                                // Conservative 30 MiB/s cold single-worker estimate; never blocks fresh rounds or >=50% budget.
+                                long coldEst = (long) Math.ceil((effectiveBytes / (30.0 * (1L << 20))) * 1e9 / speedup);
+                                if (remaining < checkpointReserve + coldEst) break;
+                            }
                             long started = System.nanoTime();
-                            tasks.add(lower(layouts, storageId, held, layout));
-                            maxLowerNanos = Math.max(maxLowerNanos, System.nanoTime() - started);
+                            var done = lower(layouts, storageId, held, selection);
+                            long elapsed = System.nanoTime() - started;
+                            tasks.add(done);
+                            lowersCompleted++;
+                            long actualWorkers = done.phases().getOrDefault("local_concurrency", (long) expectedWorkers);
+                            double perWorkByte = elapsed * effectiveSpeedup((int) Math.max(1L, actualWorkers))
+                                    / Math.max(1L, effectiveBytes);
+                            maxLowerNanosPerWorkByte = Math.max(maxLowerNanosPerWorkByte, perWorkByte);
                         } else {
                             progress = false;
                         }
@@ -440,10 +459,26 @@ public final class Maintenance {
         return layout.level0().size() >= m.lowerMinRuns() || bytes >= m.lowerMinBytes();
     }
 
-    private Task lower(LayoutReader layouts, UUID storageId, HeldLease held, Layout layout) throws IOException {
-        long started = System.nanoTime();
+    private static double effectiveSpeedup(int workers) {
+        return workers <= 1 ? 1.0 : 1.0 + 0.75 * (workers - 1);
+    }
+
+    private static long satMul(long factor, long value) {
+        return value > Long.MAX_VALUE / factor ? Long.MAX_VALUE : factor * value;
+    }
+
+    private Selection selectAndPlanLower(UUID storageId, Layout layout) throws IOException {
         var limits = config.maintenance();
-        var selection = select(layout.level0(), layout.level1(), limits.lowerBatchBytes(), limits.lowerMaxInputBytes());
+        long maxGap = Math.max(satMul(2L, limits.sstBytes()), limits.lowerBatchBytes() / 2);
+        long maxTotal = Math.max(satMul(4L, limits.lowerMaxInputBytes()), 2L << 30);
+        var raw = select(layout.level0(), layout.level1(), limits.lowerBatchBytes(), limits.lowerMaxInputBytes(),
+                maxGap, maxTotal);
+        if (dispatch != null) return raw;
+        return planLower(config.cfsRoot().resolve(storageId.toString()), raw, limits.sstBytes());
+    }
+
+    private Task lower(LayoutReader layouts, UUID storageId, HeldLease held, Selection selection) throws IOException {
+        long started = System.nanoTime();
         return execute(layouts, held, storageId, List.of(), selection, started);
     }
 
@@ -463,6 +498,10 @@ public final class Maintenance {
                 lease, job, segments, selection, deadline, held::require);
         var outputs = result.outputs();
         var phases = new LinkedHashMap<>(result.phases());
+        if (selection != null && selection.skippedFiles() > 0) {
+            phases.put("skipped_l1_files", (long) selection.skippedFiles());
+            phases.put("skipped_l1_bytes", selection.skippedBytes());
+        }
         long publishing = System.nanoTime();
         var inputs = selection == null ? null : selection.inputs();
         LayoutEvent event = fitEvent(selection == null
@@ -480,9 +519,9 @@ public final class Maintenance {
                 for (var segment : segments)
                     if (!segment.equals(current.segment(segment.id()))) throw new IOException("Flush input changed");
             } else if (!current.level0().containsAll(selection.level0())
-                    || !current.level1().containsAll(selection.level1())
+                    || !current.level1().containsAll(selection.envelopeLevel1())
                     || !new java.util.HashSet<>(overlapping(current.level1(), selection.level0()))
-                    .equals(new java.util.HashSet<>(selection.level1()))) {
+                    .equals(new java.util.HashSet<>(selection.envelopeLevel1()))) {
                 throw new IOException("Compaction inputs changed");
             }
             try { current.apply(event); }
@@ -498,18 +537,70 @@ public final class Maintenance {
                         : inputs.level0Bytes() + inputs.level1Bytes(), outputs, started, phases, inputs);
     }
 
-    record Selection(List<Layout.Run> level0, List<Layout.Run> level1, LowerInputs inputs) {}
+    /** One disjoint half-open key band {@code [from, to)} and the L1 runs replaced inside it. */
+    record Band(String from, String to, List<Layout.Run> level1) {
+        Band { level1 = List.copyOf(level1); }
+    }
 
-    // Preserve FIFO, including progress on a single oversized run. Never extend a batch past the hard limit.
-    private static List<Layout.Run> batch(List<Layout.Run> runs, long target) {
+    record Selection(List<Layout.Run> level0, List<Layout.Run> level1, List<Layout.Run> envelopeLevel1,
+                     List<Band> bands, LowerInputs inputs, int skippedFiles, long skippedBytes) {
+        Selection(List<Layout.Run> level0, List<Layout.Run> level1, LowerInputs inputs) {
+            this(level0, level1, level1, List.of(new Band(null, null, level1)), inputs, 0, 0L);
+        }
+
+        long effectiveInputBytes() { return inputs.level0Bytes() + inputs.level1Bytes(); }
+    }
+
+    // Preserve FIFO, including progress on a single oversized run. Never extend a batch past the hard limit,
+    // and stop extending before an inter-L0 gap or L1 explosion when adding a run pulls in additional L1 bytes.
+    private static List<Layout.Run> batch(List<Layout.Run> runs, List<Layout.Run> existing, long target,
+                                          long maxGapBytes, long maxTotalBytes) {
         int count = 0;
         long remaining = target;
+        long curL0Bytes = 0;
+        long curGapBytes = 0;
+        long curL1Bytes = 0;
+        boolean bounded = maxGapBytes < Long.MAX_VALUE || maxTotalBytes < Long.MAX_VALUE;
         for (var run : runs) {
             if (count > 0 && run.bytes() > remaining) break;
+            if (count > 0 && bounded && !existing.isEmpty()) {
+                var candidate = runs.subList(0, count + 1);
+                var candL1 = overlapping(existing, candidate);
+                long candL1Bytes = bytes(candL1);
+                if (candL1Bytes > curL1Bytes) {
+                    long candGap = gapBytes(candidate, candL1);
+                    if ((candGap > curGapBytes && candGap > maxGapBytes)
+                            || (curL0Bytes + run.bytes() + candL1Bytes > maxTotalBytes)) {
+                        break;
+                    }
+                    curGapBytes = candGap;
+                    curL1Bytes = candL1Bytes;
+                } else if (curGapBytes > 0) {
+                    curGapBytes = gapBytes(candidate, candL1);
+                }
+            } else if (bounded && !existing.isEmpty()) {
+                var firstOnly = runs.subList(0, 1);
+                var l1 = overlapping(existing, firstOnly);
+                curL1Bytes = bytes(l1);
+                curGapBytes = gapBytes(firstOnly, l1);
+            }
             remaining -= run.bytes();
+            curL0Bytes += run.bytes();
             count++;
         }
         return runs.subList(0, count);
+    }
+
+    private static long gapBytes(List<Layout.Run> chosen, List<Layout.Run> envelope) {
+        long gap = 0;
+        for (var prior : envelope) {
+            boolean hit = false;
+            for (var run : chosen) {
+                if (run.overlaps(prior)) { hit = true; break; }
+            }
+            if (!hit) gap += prior.bytes();
+        }
+        return gap;
     }
 
     private static long bytes(List<Layout.Run> runs) {
@@ -517,13 +608,18 @@ public final class Maintenance {
     }
 
     static Selection select(List<Layout.Run> queue, List<Layout.Run> existing, long target, long limit) {
-        var first = batch(queue, target);
+        return select(queue, existing, target, limit, Long.MAX_VALUE, Long.MAX_VALUE);
+    }
+
+    static Selection select(List<Layout.Run> queue, List<Layout.Run> existing, long target, long limit,
+                            long maxGapBytes, long maxTotalBytes) {
+        var first = batch(queue, existing, target, maxGapBytes, maxTotalBytes);
         var old = overlapping(existing, first);
         long oldBytes = bytes(old);
         long fresh = bytes(first);
         int joined = 0;
         if (target < limit && first.size() < queue.size() && oldBytes > fresh) {
-            var next = batch(queue.subList(first.size(), queue.size()), target);
+            var next = batch(queue.subList(first.size(), queue.size()), List.of(), target, Long.MAX_VALUE, Long.MAX_VALUE);
             long extra = bytes(next);
             // The second batch must fit wholly inside the first envelope, and independently touch
             // exactly the same expensive L1 inputs. Thus joining cannot pull another L1 file in.
@@ -534,6 +630,11 @@ public final class Maintenance {
             }
         }
         var chosen = List.copyOf(queue.subList(0, first.size() + joined));
+        return new Selection(chosen, old, buildLowerInputs(chosen, old, fresh, oldBytes, joined));
+    }
+
+    private static LowerInputs buildLowerInputs(List<Layout.Run> chosen, List<Layout.Run> old,
+                                                long fresh, long oldBytes, int joined) {
         var touched = new java.util.HashSet<UUID>();
         var overlaps = new ArrayList<InputOverlap>();
         for (var run : chosen) {
@@ -548,9 +649,132 @@ public final class Maintenance {
             overlaps.add(new InputOverlap(run.id(), run.bytes(), files, size));
         }
         long gap = old.stream().filter(r -> !touched.contains(r.id())).mapToLong(Layout.Run::bytes).sum();
-        var details = new LowerInputs(List.copyOf(overlaps), fresh, old.stream().map(Layout.Run::id).toList(),
+        return new LowerInputs(List.copyOf(overlaps), fresh, old.stream().map(Layout.Run::id).toList(),
                 oldBytes, gap, joined);
-        return new Selection(chosen, old, details);
+    }
+
+    /**
+     * Refines a local lower selection by probing local L0 SST directories (and at most one boundary block per gap)
+     * to identify maximal contiguous untouched L1 runs of at least {@code 2 * sstBytes}. Untouched L1 runs stay in
+     * {@code envelopeLevel1} for publication safety but are excluded from {@code level1} and never opened or rewritten.
+     */
+    static Selection planLower(Path storageDir, Selection raw, long sstBytes) throws IOException {
+        var envelope = raw.envelopeLevel1().stream().sorted(Comparator.comparing(Layout.Run::lower)).toList();
+        long minSkipBytes = 2L * sstBytes;
+        if (envelope.size() < 2 || bytes(envelope) < minSkipBytes) return raw;
+        boolean[] touched = new boolean[envelope.size()];
+        var opened = new ArrayList<SortedRun>(raw.level0().size());
+        try {
+            for (var l0 : raw.level0()) {
+                var run = SortedRun.forMerge(new SortedRun.FileInput(storageDir.resolve(l0.id() + ".sst"), l0.bytes(), new CfsIo()));
+                opened.add(run);
+                run.verifyDirectory(l0);
+                run.markOverlapping(l0, envelope, touched);
+            }
+            boolean[] skip = markSkippableRuns(envelope, touched, minSkipBytes);
+            if (!anyTrue(skip)) return raw;
+
+            // Anti-fragmentation: if an untouched prefix/suffix leaves a tiny L0-only island (< sstBytes / 2),
+            // absorb the adjacent boundary L1 file so lower never emits tiny orphan L1 SSTs.
+            if (skip[0]) {
+                long est = estimateL0Bytes(raw.level0(), opened, null, envelope.get(0).lower());
+                if (est < sstBytes / 2) {
+                    touched[0] = true;
+                    skip = markSkippableRuns(envelope, touched, minSkipBytes);
+                }
+            }
+            int lastIdx = envelope.size() - 1;
+            if (skip[lastIdx]) {
+                String tailFrom = envelope.get(lastIdx).upper() + "00";
+                long est = estimateL0Bytes(raw.level0(), opened, tailFrom, null);
+                if (est < sstBytes / 2) {
+                    touched[lastIdx] = true;
+                    skip = markSkippableRuns(envelope, touched, minSkipBytes);
+                }
+            }
+            if (!anyTrue(skip)) return raw;
+
+            var bands = new ArrayList<Band>();
+            var replaced = new ArrayList<Layout.Run>();
+            int skippedFiles = 0;
+            long skippedBytes = 0;
+            int n = envelope.size();
+            int i = 0;
+            String curFrom = null;
+            // Leading L0-only island when skip[0] is true (min(L0.lower) < envelope[0].lower()).
+            if (skip[0]) {
+                bands.add(new Band(null, envelope.get(0).lower(), List.of()));
+                while (i < n && skip[i]) {
+                    skippedFiles++;
+                    skippedBytes += envelope.get(i).bytes();
+                    i++;
+                }
+                curFrom = envelope.get(i - 1).upper() + "00";
+            }
+            while (i < n) {
+                var bandL1 = new ArrayList<Layout.Run>();
+                while (i < n && !skip[i]) {
+                    bandL1.add(envelope.get(i));
+                    replaced.add(envelope.get(i));
+                    i++;
+                }
+                String curTo = i < n ? envelope.get(i).lower() : null;
+                if (curFrom != null && curTo != null && curFrom.compareTo(curTo) >= 0) return raw;
+                bands.add(new Band(curFrom, curTo, bandL1));
+                if (i < n) {
+                    while (i < n && skip[i]) {
+                        skippedFiles++;
+                        skippedBytes += envelope.get(i).bytes();
+                        i++;
+                    }
+                    curFrom = envelope.get(i - 1).upper() + "00";
+                }
+            }
+            // Trailing L0-only island when skip[n-1] is true (max(L0.upper) > envelope[n-1].upper()).
+            if (skip[n - 1]) {
+                bands.add(new Band(curFrom, null, List.of()));
+            }
+            if (skippedFiles == 0) return raw;
+            long replacedBytes = bytes(replaced);
+            var updatedInputs = buildLowerInputs(raw.level0(), replaced, raw.inputs().level0Bytes(),
+                    replacedBytes, raw.inputs().joinedFiles());
+            return new Selection(raw.level0(), List.copyOf(replaced), envelope, List.copyOf(bands),
+                    updatedInputs, skippedFiles, skippedBytes);
+        } finally {
+            SortedRun.closeAll(opened);
+        }
+    }
+
+    private static boolean[] markSkippableRuns(List<Layout.Run> envelope, boolean[] touched, long minSkipBytes) {
+        int n = envelope.size();
+        boolean[] skip = new boolean[n];
+        int i = 0;
+        while (i < n) {
+            if (touched[i]) { i++; continue; }
+            int start = i;
+            long sum = 0;
+            while (i < n && !touched[i]) sum += envelope.get(i++).bytes();
+            if (sum >= minSkipBytes) {
+                for (int k = start; k < i; k++) skip[k] = true;
+            }
+        }
+        return skip;
+    }
+
+    private static boolean anyTrue(boolean[] flags) {
+        for (boolean f : flags) if (f) return true;
+        return false;
+    }
+
+    private static long estimateL0Bytes(List<Layout.Run> level0, List<SortedRun> opened, String from, String to) {
+        long sum = 0;
+        for (int k = 0; k < level0.size(); k++) {
+            var ref = level0.get(k);
+            if (from != null && ref.upper().compareTo(from) < 0) continue;
+            if (to != null && ref.lower().compareTo(to) >= 0) continue;
+            sum += opened.get(k).estimateBytesInRange(from, to);
+        }
+        return sum;
     }
 
     private static boolean contains(List<Layout.Run> first, List<Layout.Run> next) {

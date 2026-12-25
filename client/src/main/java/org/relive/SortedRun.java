@@ -335,8 +335,10 @@ final class SortedRun implements ReadCache.Resource {
         this(input, cache, identity, readAheadBytes, opening, 0, true, false, DEFAULT_MIN_PREFETCH_BLOCKS);
     }
 
+    static final int MAX_TAIL_HINT_BYTES = 16 * 1024 * 1024;
+
     static boolean usableTail(int tail, long bytes) {
-        return tail > TAIL_BYTES && tail <= 4 * 1024 * 1024 && tail <= bytes - 8;
+        return tail > TAIL_BYTES && tail <= MAX_TAIL_HINT_BYTES && tail <= bytes - 8;
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint) throws IOException {
@@ -405,7 +407,8 @@ final class SortedRun implements ReadCache.Resource {
                 firstOrdinals[b + 1] = firstOrdinals[b] + rows;
                 firstKeys[b] = text(bytes);
                 firstTimestamps[b] = bytes.getLong();
-                new Row(firstKeys[b], firstTimestamps[b], null);
+                if (firstKeys[b].isEmpty() || firstTimestamps[b] < 0)
+                    throw new IOException("Invalid sorted block directory");
                 if (b > 0 && compare(firstKeys[b - 1], firstTimestamps[b - 1], firstKeys[b], firstTimestamps[b]) >= 0)
                     throw new IOException("Unordered sorted block directory");
             }
@@ -532,6 +535,66 @@ final class SortedRun implements ReadCache.Resource {
     RunHeat heat() { return heat; }
 
     int blockCount() { return blockLengths.length; }
+
+    /**
+     * Marks every entry in {@code sortedDisjoint} (sorted by lower bound, pairwise disjoint) whose inclusive key range
+     * contains at least one stored key of this run (including tombstones). Uses directory fence keys first and caches
+     * at most one decoded predecessor block so large internal gaps reject hundreds of untouched runs with at most one read.
+     */
+    void markOverlapping(Layout.Run ref, List<Layout.Run> sortedDisjoint, boolean[] touched) throws IOException {
+        if (firstKeys.length == 0 || sortedDisjoint.isEmpty()) return;
+        int cachedIdx = -1;
+        DecodedBlock cached = null;
+        String cachedLastKey = null;
+        for (int j = 0; j < sortedDisjoint.size(); j++) {
+            if (touched[j]) continue;
+            var target = sortedDisjoint.get(j);
+            if (!ref.overlaps(target)) continue;
+            String lo = target.lower(), hi = target.upper();
+            int b = firstBlockAtOrAfter(lo);
+            if (b < firstKeys.length && firstKeys[b].compareTo(hi) <= 0) {
+                touched[j] = true;
+                continue;
+            }
+            if (b == 0) continue;
+            int pred = b - 1;
+            if (pred != cachedIdx) {
+                cached = readBlocks(pred, pred + 1, null).get(0);
+                int lastSlot = cached.slots().length - 2;
+                cachedLastKey = decode(cached.rows(), cached.slots(), lastSlot).key();
+                cachedIdx = pred;
+            }
+            if (cachedLastKey.compareTo(lo) < 0) continue;
+            int rowCount = cached.slots().length - 1;
+            int low = 0, high = rowCount;
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (decode(cached.rows(), cached.slots(), mid).key().compareTo(lo) < 0) low = mid + 1;
+                else high = mid;
+            }
+            if (low < rowCount && decode(cached.rows(), cached.slots(), low).key().compareTo(hi) <= 0)
+                touched[j] = true;
+        }
+    }
+
+    private int firstBlockAtOrAfter(String key) {
+        int low = 0, high = firstKeys.length;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (firstKeys[mid].compareTo(key) < 0) low = mid + 1;
+            else high = mid;
+        }
+        return low;
+    }
+
+    /** Zero-I/O upper-bound estimate of on-disk block bytes overlapping half-open key range {@code [from, to)}. */
+    long estimateBytesInRange(String from, String to) {
+        if (firstKeys.length == 0) return 0L;
+        int start = from == null ? 0 : blockOf(from, Long.MAX_VALUE);
+        int end = to == null ? firstKeys.length - 1 : firstBlockAtOrAfter(to) - 1;
+        if (end < start) return 0L;
+        return blockEnd(end) - blockStart(start);
+    }
 
     private long blockStart(int block) { return block == 0 ? 0 : blockOffsets[block]; }
 
@@ -1153,10 +1216,19 @@ final class SortedRun implements ReadCache.Resource {
 
     /** Writes and forces a new file; {@code keys} is a count estimate for sizing the Bloom filter. */
     static Written writeFile(Path path, Rows rows, long keys) throws IOException {
+        return writeFile(path, rows, keys, true);
+    }
+
+    /** Writes an ephemeral scratch SST (e.g. local staging before S3 PUT+HEAD) without a local fsync. */
+    static Written writeScratchFile(Path path, Rows rows, long keys) throws IOException {
+        return writeFile(path, rows, keys, false);
+    }
+
+    private static Written writeFile(Path path, Rows rows, long keys, boolean force) throws IOException {
         try (var channel = FileChannel.open(path, CREATE_NEW, WRITE)) {
             var data = write(channel, rows, keys, 1 << 20);
             if (channel.position() != data.bytes()) throw new IOException("Incomplete sorted file output");
-            channel.force(true);
+            if (force) channel.force(true);
             return data;
         }
     }

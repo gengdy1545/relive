@@ -27,15 +27,25 @@ import static java.nio.file.StandardOpenOption.READ;
 
 /** Data plane only. No access to layout publication, leases, or the metadata store. */
 final class MaintenanceWorker {
+    /** Shared bounded upload executor and disk-slot semaphore across local parallel range workers. */
+    record SharedUpload(ExecutorService executor, Semaphore slots, Set<Path> tempFiles) {}
+
     private final ReliveClientConfig.Maintenance limits;
     private final ObjectStore objects;
     private final Path directory, temporary;
     private final long deadline;
     private final MaintenanceDispatch.Work work;
     private final boolean journal;
+    private final SharedUpload sharedUpload;
+    private final Map<UUID, Long> l0RowsRead;
 
     MaintenanceWorker(MaintenanceDispatch.Work work, Path root, Path temporary, ObjectStore objects,
                       long deadline, boolean journal) {
+        this(work, root, temporary, objects, deadline, journal, null, null);
+    }
+
+    MaintenanceWorker(MaintenanceDispatch.Work work, Path root, Path temporary, ObjectStore objects,
+                      long deadline, boolean journal, SharedUpload sharedUpload, Map<UUID, Long> l0RowsRead) {
         this.work = work;
         this.directory = root.resolve(work.storage().toString());
         this.temporary = temporary;
@@ -43,6 +53,8 @@ final class MaintenanceWorker {
         this.objects = objects;
         this.deadline = deadline;
         this.journal = journal;
+        this.sharedUpload = sharedUpload;
+        this.l0RowsRead = l0RowsRead;
     }
 
     MaintenanceDispatch.Result execute() throws IOException {
@@ -297,7 +309,7 @@ final class MaintenanceWorker {
             long estimate = Math.max(1, limits.sstBytes() / rowBytes);
             var outputs = new ArrayList<Layout.Run>();
             int diskSlots = pipelinedDiskSlots(limits);
-            if (!objects.supportsAsyncPut() || !merged.hasMore() || diskSlots <= 1) {
+            if (!objects.supportsAsyncPut() || !merged.hasMore() || (sharedUpload == null && diskSlots <= 1)) {
                 long emitted = 0, writing = 0, uploading = 0;
                 while (merged.hasMore()) {
                     var id = allocate();
@@ -307,7 +319,7 @@ final class MaintenanceWorker {
                         Files.delete(local);
                         long began = System.nanoTime();
                         var counted = new Counting(merged.chunk(limits.sstBytes()));
-                        written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
+                        written = SortedRun.writeScratchFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
                         long localWritten = System.nanoTime();
                         objects.put(ReliveClient.objectName(storageId, id), local);
                         writing += localWritten - began;
@@ -342,16 +354,19 @@ final class MaintenanceWorker {
      */
     private MaintenanceDispatch.Result lowerPipelined(UUID storageId, Merged merged, long totalRows, long estimate,
                                                       List<Layout.Run> outputs, int diskSlots) throws IOException {
-        ExecutorService uploader = Executors.newFixedThreadPool(diskSlots, runnable -> {
+        boolean ownsUploader = sharedUpload == null;
+        ExecutorService uploader = ownsUploader ? Executors.newFixedThreadPool(diskSlots, runnable -> {
             var thread = new Thread(runnable, "relive-lower-upload");
             thread.setDaemon(true);
             return thread;
-        });
+        }) : sharedUpload.executor();
         var completion = new ExecutorCompletionService<Void>(uploader);
-        var uploadSlots = new Semaphore(diskSlots);
+        var uploadSlots = ownsUploader ? new Semaphore(diskSlots) : sharedUpload.slots();
         var uploadFailed = new AtomicReference<Throwable>();
         var uploadNanos = new LongAdder();
-        Set<Path> tempFiles = ConcurrentHashMap.newKeySet();
+        Set<Path> ownedTempFiles = ConcurrentHashMap.newKeySet();
+        Set<Path> trackedTempFiles = ownsUploader ? ownedTempFiles : sharedUpload.tempFiles();
+        var ownFutures = new ArrayList<Future<Void>>();
         int submitted = 0;
         long emitted = 0, writing = 0, uploadWait = 0;
         boolean completed = false;
@@ -385,14 +400,15 @@ final class MaintenanceWorker {
                     Files.delete(local);
                     long began = System.nanoTime();
                     var counted = new Counting(merged.chunk(limits.sstBytes()));
-                    var written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
+                    var written = SortedRun.writeScratchFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
                     writing += System.nanoTime() - began;
                     emitted += counted.rows;
                     outputs.add(run(id, 1, written, counted.rows));
                     var uploadFile = local;
                     var objectName = ReliveClient.objectName(storageId, id);
-                    tempFiles.add(uploadFile);
-                    completion.submit(() -> {
+                    ownedTempFiles.add(uploadFile);
+                    if (!ownsUploader) trackedTempFiles.add(uploadFile);
+                    var future = completion.submit(() -> {
                         long uploadStart = System.nanoTime();
                         try {
                             if (uploadFailed.get() != null) return null;
@@ -409,16 +425,19 @@ final class MaintenanceWorker {
                         } finally {
                             try { Files.deleteIfExists(uploadFile); }
                             catch (IOException ignored) { /* best-effort temp cleanup */ }
-                            tempFiles.remove(uploadFile);
+                            ownedTempFiles.remove(uploadFile);
+                            if (!ownsUploader) trackedTempFiles.remove(uploadFile);
                             uploadSlots.release();
                         }
                     });
+                    ownFutures.add(future);
                     handedOff = true;
                     submitted++;
                 } finally {
                     if (!handedOff) {
                         if (local != null) {
-                            tempFiles.remove(local);
+                            ownedTempFiles.remove(local);
+                            if (!ownsUploader) trackedTempFiles.remove(local);
                             try { Files.deleteIfExists(local); }
                             catch (IOException ignored) { /* best-effort temp cleanup */ }
                         }
@@ -460,19 +479,24 @@ final class MaintenanceWorker {
             phases.put("upload_wait", millis(uploadWait));
             return work.result(outputs, phases);
         } finally {
-            if (!completed) uploadFailed.compareAndSet(null, new IOException("Maintenance lower aborted"));
-            uploader.shutdownNow();
-            boolean interrupted = Thread.interrupted();
-            try {
-                uploader.awaitTermination(5, TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
-                interrupted = true;
-            } finally {
-                if (interrupted) Thread.currentThread().interrupt();
+            if (!completed) {
+                uploadFailed.compareAndSet(null, new IOException("Maintenance lower aborted"));
+                for (var f : ownFutures) f.cancel(true);
             }
-            for (var leftover : List.copyOf(tempFiles)) {
-                try { Files.deleteIfExists(leftover); }
-                catch (IOException ignored) { /* best-effort temp cleanup */ }
+            if (ownsUploader) {
+                uploader.shutdownNow();
+                boolean interrupted = Thread.interrupted();
+                try {
+                    uploader.awaitTermination(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                } finally {
+                    if (interrupted) Thread.currentThread().interrupt();
+                }
+                for (var leftover : List.copyOf(ownedTempFiles)) {
+                    try { Files.deleteIfExists(leftover); }
+                    catch (IOException ignored) { /* best-effort temp cleanup */ }
+                }
             }
         }
     }
@@ -520,6 +544,7 @@ final class MaintenanceWorker {
                 if (row == null) {
                     if (last && (!ref.upper().equals(end) || first && count != ref.rows()))
                         throw new IOException("SST end differs from its layout: " + ref.id());
+                    if (ref.level() == 0 && l0RowsRead != null) l0RowsRead.put(ref.id(), count);
                 } else {
                     if (row.key().compareTo(ref.lower()) < 0 || row.key().compareTo(ref.upper()) > 0)
                         throw new IOException("Row outside SST bounds: " + ref.id());
@@ -628,7 +653,7 @@ final class MaintenanceWorker {
 
     /** Sequential block reads of an object come from one wider range read. */
     private static final class ReadAhead implements SortedRun.Input {
-        private static final int WINDOW = 4 << 20;
+        private static final int WINDOW = 8 << 20;
         private final SortedRun.Input source;
         private byte[] window;
         private long start = -1;

@@ -83,4 +83,22 @@ public class DirectoryHintTest {
         assertEquals(many.stream().map(Layout.Run::withoutTail).toList(), fit.outputs());
     }
 
+    @Test public void usableTailAcceptsUpTo16MiBForLargeSstsAndRejectsAbove() {
+        long sst64MiB = 64L << 20;
+        int fourMiB = 4 * 1024 * 1024;
+        int fiveMiB = 5 * 1024 * 1024;
+        int sixteenMiB = 16 * 1024 * 1024;
+        assertTrue("4 MiB + 1 must be accepted for 64 MiB SSTs", SortedRun.usableTail(fourMiB + 1, sst64MiB));
+        assertTrue("5 MiB tail (typical 64 MiB SST) must be accepted", SortedRun.usableTail(fiveMiB, sst64MiB));
+        assertTrue("16 MiB boundary must be accepted", SortedRun.usableTail(sixteenMiB, sst64MiB));
+        assertFalse("above 16 MiB must be rejected", SortedRun.usableTail(sixteenMiB + 1, sst64MiB));
+        assertFalse("tail exceeding bytes - 8 must be rejected", SortedRun.usableTail(fiveMiB, fiveMiB + 7));
+
+        var id = UUID.randomUUID();
+        var run = new Layout.Run(id, 1, sst64MiB, 1_100_000L, "01", "ff", 1, 10, fiveMiB);
+        var event = new LayoutEvent.Lower(id, id, List.of(), List.of(), List.of(run), 1);
+        var replay = Layout.EMPTY.apply(LayoutEvent.decode(event.encode()));
+        assertEquals(List.of(run), Layout.fromLines(replay.lines()).level1());
+        assertEquals(fiveMiB, Layout.fromLines(replay.lines()).level1().get(0).tailBytes());
+    }
 }
