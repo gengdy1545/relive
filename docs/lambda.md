@@ -32,8 +32,10 @@ permission is required by the worker. Restrict invocation to trusted schedulers.
 A worker receives private key boundaries in the body. Do not log payloads.
 
 Plan for the memory of all overlapping inputs of one worker, including L0 directories,
-read-ahead buffers and the decoded flush input. Provide space in /tmp for an output SST
-and the largest single key history. Size each task for a comfortable margin before
+read-ahead buffers and the decoded flush input. Provide space in /tmp for up to three
+output SSTs (pipelined lower bounds simultaneous temporary files to at most 224 MiB of
+configured `sst_bytes`, falling back to one SST at `sst_bytes >= 128 MiB`) plus the largest
+single key history. Size each task for a comfortable margin before
 the Lambda timeout. Keep the scheduler alive through the entire round. A worker
 deadline does not interrupt an in-progress storage syscall.
 

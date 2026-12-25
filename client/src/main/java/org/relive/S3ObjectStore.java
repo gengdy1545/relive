@@ -137,6 +137,8 @@ final class S3ObjectStore implements ObjectStore {
 
     private String key(String name) { return prefix.isEmpty() ? name : prefix + "/" + name; }
 
+    @Override public boolean supportsAsyncPut() { return true; }
+
     @Override public void put(String name, Path file) throws IOException {
         long bytes = Files.size(file);
         try {

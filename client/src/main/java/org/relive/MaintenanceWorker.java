@@ -10,12 +10,17 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 
 import static java.nio.file.StandardOpenOption.READ;
@@ -47,7 +52,7 @@ final class MaintenanceWorker {
     }
 
     private void checkTime() throws IOException {
-        if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline)
+        if (Thread.currentThread().isInterrupted() || deadline - System.nanoTime() <= 0)
             throw new IOException("Maintenance worker deadline reached");
     }
 
@@ -104,7 +109,7 @@ final class MaintenanceWorker {
                 int permits = (int) Math.min(segment.length(), m.flushReadBytes());
                 budget.acquire(permits);
                 try {
-                    if (System.nanoTime() > deadline) throw new IOException("Maintenance round time limit reached");
+                    if (deadline - System.nanoTime() < 0) throw new IOException("Maintenance round time limit reached");
                     return read(directory, segment, phases);
                 } finally {
                     budget.release(permits);
@@ -198,7 +203,7 @@ final class MaintenanceWorker {
         var outputs = new ArrayList<Layout.Run>();
         long emitted = 0;
         while (merged.hasMore()) {
-            if (System.nanoTime() > deadline) throw new IOException("Maintenance round time limit reached");
+            if (deadline - System.nanoTime() < 0) throw new IOException("Maintenance round time limit reached");
             var id = allocate();
             var counted = new Counting(merged.chunk(limits.sstBytes()));
             var written = SortedRun.writeFile(directory.resolve(id + ".sst"), counted, Math.max(1, Math.min(rowsPerOutput, rows - emitted)));
@@ -291,31 +296,205 @@ final class MaintenanceWorker {
             long rowBytes = Math.max(32, inputBytes / Math.max(1, totalRows));
             long estimate = Math.max(1, limits.sstBytes() / rowBytes);
             var outputs = new ArrayList<Layout.Run>();
-            long emitted = 0, writing = 0, uploading = 0;
-            while (merged.hasMore()) {
-                var id = allocate();
-                var local = Files.createTempFile(temporary, "relive-l1-", ".sst");
-                SortedRun.Written written;
-                try {
-                    Files.delete(local);
-                    long began = System.nanoTime();
-                    var counted = new Counting(merged.chunk(limits.sstBytes()));
-                    written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
-                    long localWritten = System.nanoTime();
-                    objects.put(ReliveClient.objectName(storageId, id), local);
-                    writing += localWritten - began;
-                    uploading += System.nanoTime() - localWritten;
-                    emitted += counted.rows;
-                    outputs.add(run(id, 1, written, counted.rows));
-                } finally {
-                    Files.deleteIfExists(local);
+            int diskSlots = pipelinedDiskSlots(limits);
+            if (!objects.supportsAsyncPut() || !merged.hasMore() || diskSlots <= 1) {
+                long emitted = 0, writing = 0, uploading = 0;
+                while (merged.hasMore()) {
+                    var id = allocate();
+                    var local = Files.createTempFile(temporary, "relive-l1-", ".sst");
+                    SortedRun.Written written;
+                    try {
+                        Files.delete(local);
+                        long began = System.nanoTime();
+                        var counted = new Counting(merged.chunk(limits.sstBytes()));
+                        written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
+                        long localWritten = System.nanoTime();
+                        objects.put(ReliveClient.objectName(storageId, id), local);
+                        writing += localWritten - began;
+                        uploading += System.nanoTime() - localWritten;
+                        emitted += counted.rows;
+                        outputs.add(run(id, 1, written, counted.rows));
+                    } finally {
+                        Files.deleteIfExists(local);
+                    }
+                    checkTime();
                 }
-                checkTime();
+                return work.result(outputs, Map.of("merge_write", millis(writing), "upload", millis(uploading)));
             }
-            return work.result(outputs, Map.of("merge_write", millis(writing), "upload", millis(uploading)));
+            return lowerPipelined(storageId, merged, totalRows, estimate, outputs, diskSlots);
         } finally {
             SortedRun.closeAll(opened);
         }
+    }
+
+    /**
+     * Bounds simultaneous temporary L1 SSTs on disk (in-progress local write + in-flight uploads) to fit comfortably
+     * within a 512 MiB AWS Lambda /tmp budget (<= 3 SSTs at 64 MiB; falls back to sequential 1 SST at >= 128 MiB).
+     */
+    static int pipelinedDiskSlots(ReliveClientConfig.Maintenance limits) {
+        int byDisk = (int) Math.min(4L, (224L << 20) / Math.max(1L, limits.sstBytes()));
+        return Math.max(1, Math.min(Math.min(4, Math.max(1, limits.flushConcurrency())), byDisk));
+    }
+
+    /**
+     * Overlaps object uploads with local merge/write on a bounded worker pool so S3 PUT+HEAD latency stays off the
+     * merge critical path while strictly capping simultaneous temporary SSTs to {@code diskSlots}.
+     */
+    private MaintenanceDispatch.Result lowerPipelined(UUID storageId, Merged merged, long totalRows, long estimate,
+                                                      List<Layout.Run> outputs, int diskSlots) throws IOException {
+        ExecutorService uploader = Executors.newFixedThreadPool(diskSlots, runnable -> {
+            var thread = new Thread(runnable, "relive-lower-upload");
+            thread.setDaemon(true);
+            return thread;
+        });
+        var completion = new ExecutorCompletionService<Void>(uploader);
+        var uploadSlots = new Semaphore(diskSlots);
+        var uploadFailed = new AtomicReference<Throwable>();
+        var uploadNanos = new LongAdder();
+        Set<Path> tempFiles = ConcurrentHashMap.newKeySet();
+        int submitted = 0;
+        long emitted = 0, writing = 0, uploadWait = 0;
+        boolean completed = false;
+        try {
+            while (merged.hasMore()) {
+                rethrowIfFailed(uploadFailed);
+                long waitStart = System.nanoTime();
+                long waitNanos = deadline - waitStart;
+                if (waitNanos <= 0) {
+                    rethrowIfFailed(uploadFailed);
+                    throw new IOException("Maintenance worker deadline reached");
+                }
+                boolean acquired = false;
+                boolean handedOff = false;
+                Path local = null;
+                try {
+                    try {
+                        if (!uploadSlots.tryAcquire(waitNanos, TimeUnit.NANOSECONDS)) {
+                            rethrowIfFailed(uploadFailed);
+                            throw new IOException("Maintenance worker deadline reached");
+                        }
+                        acquired = true;
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted while waiting for upload slot", interrupted);
+                    }
+                    uploadWait += System.nanoTime() - waitStart;
+                    rethrowIfFailed(uploadFailed);
+                    var id = allocate();
+                    local = Files.createTempFile(temporary, "relive-l1-", ".sst");
+                    Files.delete(local);
+                    long began = System.nanoTime();
+                    var counted = new Counting(merged.chunk(limits.sstBytes()));
+                    var written = SortedRun.writeFile(local, counted, Math.max(1, Math.min(estimate, totalRows - emitted)));
+                    writing += System.nanoTime() - began;
+                    emitted += counted.rows;
+                    outputs.add(run(id, 1, written, counted.rows));
+                    var uploadFile = local;
+                    var objectName = ReliveClient.objectName(storageId, id);
+                    tempFiles.add(uploadFile);
+                    completion.submit(() -> {
+                        long uploadStart = System.nanoTime();
+                        try {
+                            if (uploadFailed.get() != null) return null;
+                            checkTime();
+                            objects.put(objectName, uploadFile);
+                            uploadNanos.add(System.nanoTime() - uploadStart);
+                            return null;
+                        } catch (Throwable error) {
+                            uploadFailed.compareAndSet(null, error);
+                            if (error instanceof IOException io) throw io;
+                            if (error instanceof Error e) throw e;
+                            if (error instanceof RuntimeException r) throw r;
+                            throw new IOException("Failed to upload object " + objectName, error);
+                        } finally {
+                            try { Files.deleteIfExists(uploadFile); }
+                            catch (IOException ignored) { /* best-effort temp cleanup */ }
+                            tempFiles.remove(uploadFile);
+                            uploadSlots.release();
+                        }
+                    });
+                    handedOff = true;
+                    submitted++;
+                } finally {
+                    if (!handedOff) {
+                        if (local != null) {
+                            tempFiles.remove(local);
+                            try { Files.deleteIfExists(local); }
+                            catch (IOException ignored) { /* best-effort temp cleanup */ }
+                        }
+                        if (acquired) uploadSlots.release();
+                    }
+                }
+                checkTime();
+            }
+            long drainStart = System.nanoTime();
+            for (int i = 0; i < submitted; i++) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    rethrowIfFailed(uploadFailed);
+                    var immediate = completion.poll();
+                    if (immediate == null) throw new IOException("Maintenance worker deadline reached");
+                    joinUpload(immediate);
+                    continue;
+                }
+                Future<Void> done;
+                try {
+                    done = completion.poll(remaining, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while uploading outputs", interrupted);
+                }
+                if (done == null) {
+                    rethrowIfFailed(uploadFailed);
+                    throw new IOException("Maintenance worker deadline reached");
+                }
+                joinUpload(done);
+            }
+            uploadWait += System.nanoTime() - drainStart;
+            rethrowIfFailed(uploadFailed);
+            checkTime();
+            completed = true;
+            var phases = new LinkedHashMap<String, Long>();
+            phases.put("merge_write", millis(writing));
+            phases.put("upload", millis(uploadNanos.sum()));
+            phases.put("upload_wait", millis(uploadWait));
+            return work.result(outputs, phases);
+        } finally {
+            if (!completed) uploadFailed.compareAndSet(null, new IOException("Maintenance lower aborted"));
+            uploader.shutdownNow();
+            boolean interrupted = Thread.interrupted();
+            try {
+                uploader.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+            for (var leftover : List.copyOf(tempFiles)) {
+                try { Files.deleteIfExists(leftover); }
+                catch (IOException ignored) { /* best-effort temp cleanup */ }
+            }
+        }
+    }
+
+    private static void joinUpload(Future<Void> upload) throws IOException {
+        try {
+            upload.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while uploading outputs", interrupted);
+        } catch (ExecutionException failure) {
+            throw Futures.unwrap(failure);
+        }
+    }
+
+    private static void rethrowIfFailed(AtomicReference<Throwable> failure) throws IOException {
+        var error = failure.get();
+        if (error == null) return;
+        if (error instanceof IOException io) throw io;
+        if (error instanceof Error e) throw e;
+        if (error instanceof RuntimeException r) throw r;
+        throw new IOException("Maintenance upload failed", error);
     }
 
     private SortedRun open(Path directory, UUID storageId, Layout.Run run) throws IOException {

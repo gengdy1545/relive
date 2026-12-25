@@ -198,6 +198,7 @@ without scanning row fingerprints. These counters do not measure physical NFS op
 ## Maintenance
 
 Each round acquires a shard lease and runs tasks until no work remains or its runtime limit is reached.
+Once at least one task completes, the scheduler stops cleanly before starting another task whose observed duration plus checkpoint reserve exceeds the remaining runtime budget, and attempts checkpointing on best-effort even if a later task fails while the lease remains valid.
 The scheduler publishes one complete task at a time. The [Lambda execution mode](lambda.md)
 dispatches flush I/O and independent, half-open key ranges of a lower to remote workers.
 The workers have no metadata connection. An unavailable worker fails its task after bounded retries.
@@ -206,7 +207,7 @@ The scheduler preserves the existing transaction and event formats.
 | Task | Behavior |
 | --- | --- |
 | Flush | Validate, decode and sort sealed segments; merge into L0 SSTs; publish replacements |
-| Lower | Merge selected L0 runs with all overlapping L1 runs; upload outputs; publish replacements |
+| Lower | Merge selected L0 runs with all overlapping L1 runs; pipeline bounded S3 uploads with merge/write; publish replacements |
 | Checkpoint | Write complete layout pages, then update the head to reference them |
 | Retirement | Record replaced files after publication is confirmed |
 | Collection plan | Report retired, in-progress and orphan files without deleting them |

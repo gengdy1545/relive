@@ -44,7 +44,10 @@ public final class Maintenance {
         public static Options all(Path temporary) { return new Options(List.of(), temporary, true, true, true, false); }
     }
 
-    /** {@code phases} are milliseconds; a flush's open, read, decode and sort are summed over its reading threads. */
+    /**
+     * {@code phases} are milliseconds; a flush's open, read, decode and sort are summed over its reading threads,
+     * and a pipelined lower's {@code upload} is summed over its upload threads while {@code upload_wait} tracks merge-thread wait.
+     */
     public record Task(String kind, String outcome, int inputs, long inputBytes, int outputs, long outputBytes,
                        long outputRows, long millis, Map<String, Long> phases, LowerInputs selection) {
         public Task(String kind, String outcome, int inputs, long inputBytes, int outputs, long outputBytes,
@@ -161,28 +164,56 @@ public final class Maintenance {
             var lease = metadata.acquire(shard, owner, config.maintenance().leaseMillis());
             if (lease.isEmpty()) return report(shard, false, layouts.fresh(), tasks, null);
             try (var held = new HeldLease(lease.get())) {
-                boolean progress = true;
-                while (progress && System.nanoTime() < deadline) {
-                    layout = layouts.fresh();
-                    if (options.flush() && shouldFlush(layout)) tasks.add(flush(layouts, storageId, held, layout));
-                    else if (options.lower() && objects != null && shouldLower(layout)) tasks.add(lower(layouts, storageId, held, layout));
-                    else progress = false;
-                }
-                if (options.checkpoint()) checkpoint(layouts, shard);
-                if (options.plan()) collection = plan(layouts, shard, storageId);
-                if (options.collect()) {
-                    long started = System.nanoTime();
-                    // Repair missing retirements first. Backfilled retirements get a new, full grace period.
-                    plan(layouts, shard, storageId);
-                    var gc = MaintenanceGc.collect(config.cfsRoot().resolve(storageId.toString()), storageId, metadata,
-                            objects, held.lease, layouts.fresh(), System.currentTimeMillis(), config.reads().retiredGraceMillis(),
-                            config.reads().clockSkewMillis(), () -> {
-                                held.require();
-                                if (System.nanoTime() >= deadline) throw new IOException("Collection deadline reached");
-                            });
-                    tasks.add(task("collect", "completed", 0, 0, List.of(), started,
-                            Map.of("retired", gc.retired(), "abandoned", gc.abandoned(),
-                                    "protected_attempts", gc.protectedAttempts()), null));
+                boolean checkpointAttempted = false;
+                try {
+                    boolean progress = true;
+                    long maxRuntimeNanos = TimeUnit.MILLISECONDS.toNanos(config.maintenance().maxRuntimeMillis());
+                    long checkpointReserve = options.checkpoint()
+                            ? Math.min(TimeUnit.SECONDS.toNanos(5), maxRuntimeNanos / 10) : 0L;
+                    long maxFlushNanos = 0, maxLowerNanos = 0;
+                    while (progress && deadline - System.nanoTime() > 0) {
+                        layout = layouts.fresh();
+                        long remaining = deadline - System.nanoTime();
+                        if (options.flush() && shouldFlush(layout)) {
+                            if (!tasks.isEmpty() && remaining < checkpointReserve + maxFlushNanos) break;
+                            long started = System.nanoTime();
+                            tasks.add(flush(layouts, storageId, held, layout));
+                            maxFlushNanos = Math.max(maxFlushNanos, System.nanoTime() - started);
+                        } else if (options.lower() && objects != null && shouldLower(layout)) {
+                            if (!tasks.isEmpty() && remaining < checkpointReserve + maxLowerNanos) break;
+                            long started = System.nanoTime();
+                            tasks.add(lower(layouts, storageId, held, layout));
+                            maxLowerNanos = Math.max(maxLowerNanos, System.nanoTime() - started);
+                        } else {
+                            progress = false;
+                        }
+                    }
+                    if (options.checkpoint()) {
+                        checkpointAttempted = true;
+                        checkpoint(layouts, shard);
+                    }
+                    if (options.plan()) collection = plan(layouts, shard, storageId);
+                    if (options.collect()) {
+                        long started = System.nanoTime();
+                        // Repair missing retirements first. Backfilled retirements get a new, full grace period.
+                        plan(layouts, shard, storageId);
+                        var gc = MaintenanceGc.collect(config.cfsRoot().resolve(storageId.toString()), storageId, metadata,
+                                objects, held.lease, layouts.fresh(), System.currentTimeMillis(), config.reads().retiredGraceMillis(),
+                                config.reads().clockSkewMillis(), () -> {
+                                    held.require();
+                                    if (deadline - System.nanoTime() <= 0) throw new IOException("Collection deadline reached");
+                                });
+                        tasks.add(task("collect", "completed", 0, 0, List.of(), started,
+                                Map.of("retired", gc.retired(), "abandoned", gc.abandoned(),
+                                        "protected_attempts", gc.protectedAttempts()), null));
+                    }
+                } catch (IOException | RuntimeException error) {
+                    if (!tasks.isEmpty() && options.checkpoint() && !checkpointAttempted
+                            && !held.lost.get() && !isLeaseLost(error)) {
+                        try { checkpoint(layouts, shard); }
+                        catch (IOException | RuntimeException suppressed) { error.addSuppressed(suppressed); }
+                    }
+                    throw error;
                 }
             }
             var done = report(shard, true, layouts.fresh(), tasks, null);
@@ -444,7 +475,7 @@ public final class Maintenance {
         held.require();
         long generation = layouts.publish(event, lease, current -> {
             held.require();
-            if (System.nanoTime() >= deadline) throw new IOException("Maintenance publication deadline reached");
+            if (deadline - System.nanoTime() <= 0) throw new IOException("Maintenance publication deadline reached");
             if (selection == null) {
                 for (var segment : segments)
                     if (!segment.equals(current.segment(segment.id()))) throw new IOException("Flush input changed");
@@ -532,6 +563,12 @@ public final class Maintenance {
         String lower = inputs.stream().map(Layout.Run::lower).min(Comparator.naturalOrder()).orElseThrow();
         String upper = inputs.stream().map(Layout.Run::upper).max(Comparator.naturalOrder()).orElseThrow();
         return level1.stream().filter(run -> run.lower().compareTo(upper) <= 0 && run.upper().compareTo(lower) >= 0).toList();
+    }
+
+    private static boolean isLeaseLost(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause())
+            if (current instanceof MetaStore.LeaseLost) return true;
+        return false;
     }
 
     private void checkpoint(LayoutReader layouts, Shard shard) throws IOException {

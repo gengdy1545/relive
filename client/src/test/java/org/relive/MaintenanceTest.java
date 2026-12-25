@@ -939,4 +939,219 @@ public class MaintenanceTest {
         assertEquals(before, layout());
         assertTrue(store.retirements(shard).isEmpty());
     }
+
+    @Test public void softDeadlineStopsBetweenTasksCleanlyAndWritesCheckpoint() throws Exception {
+        var flushSettings = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 64 * 1024, 4, 1L << 20,
+                100, 1L << 40, 1L << 30, 1 << 16, 1_000_000, 60_000, 60_000, 0);
+        var config = config(flushSettings);
+        var expected = write(2, 60, 0, new Random(701), config);
+        assertNull(Maintenance.runOnce(config,
+                new Maintenance.Options(List.of(), temporary.getRoot().toPath(), true, false, false),
+                store, objects).get(0).failure());
+        var level0 = layout().level0();
+        assertTrue("need at least 2 L0 runs to test stopping between lowers: " + level0.size(), level0.size() >= 2);
+        long oneRunBytes = level0.get(0).bytes();
+        // Each lower takes ~1100 ms; with maxRuntimeMillis=2000, lower #1 completes (~900 ms remaining < 200 ms reserve + 1100 ms)
+        // so the round stops cleanly before starting doomed lower #2 and still writes the checkpoint.
+        var slowObjects = new MemoryObjectStore() {
+            @Override public void put(String key, Path file) throws IOException {
+                try { Thread.sleep(1_100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        objects = slowObjects;
+        var tight = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                1, 1L << 40, oneRunBytes, 1 << 16, 1, 2_000, 60_000, 0, oneRunBytes);
+        var report = Maintenance.runOnce(config(tight), Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects).get(0);
+        assertNull("round must stop cleanly without deadline abort: " + report, report.failure());
+        assertEquals("only first lower should run before soft-deadline stop", 1, report.tasks().size());
+        assertEquals("lower", report.tasks().get(0).kind());
+        assertTrue("remaining L0 runs stay intact for next round", layout().level0().size() >= 1);
+        assertEquals("checkpoint must be written on soft-deadline exit",
+                layout().generation(), store.head(shard).checkpoint());
+        verify(config(tight), expected, 60);
+    }
+
+    @Test public void midTaskFailureAfterPriorTaskStillCheckpointsCompletedWork() throws Exception {
+        var config = config(settings(1, 1 << 16, 1));
+        var expected = write(1, 20, 0, new Random(702), config);
+        objects.failPuts.set(1);
+        var tightCheckpoint = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                1, 1L << 40, 1L << 30, 1 << 16, 1, 60_000, 60_000, 0);
+        var report = Maintenance.runOnce(config(tightCheckpoint), Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects).get(0);
+        assertNotNull("lower upload failure must still be reported", report.failure());
+        assertEquals("flush task completed before lower failed", 1, report.tasks().size());
+        assertEquals("flush", report.tasks().get(0).kind());
+        assertEquals("completed flush work must still be checkpointed",
+                layout().generation(), store.head(shard).checkpoint());
+        verify(config(tightCheckpoint), expected, 20);
+    }
+
+    @Test public void pipelinedLowerUploadsConcurrentlyPreservesOrderAndCleansTempFiles() throws Exception {
+        var inFlight = new java.util.concurrent.atomic.AtomicInteger();
+        var peak = new java.util.concurrent.atomic.AtomicInteger();
+        var overlap = new java.util.concurrent.CountDownLatch(2);
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public void put(String key, Path file) throws IOException {
+                int current = inFlight.incrementAndGet();
+                peak.accumulateAndGet(current, Math::max);
+                overlap.countDown();
+                try {
+                    overlap.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    super.put(key, file);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                } finally {
+                    inFlight.decrementAndGet();
+                }
+            }
+        };
+        objects = asyncObjects;
+        var tempDir = temporary.newFolder("lower-async-ok").toPath();
+        var settings = settings(1, 1 << 16, 1, 4);
+        var config = config(settings);
+        var expected = write(2, 160, 0, new Random(703), config);
+        var report = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertNull(report.toString(), report.failure());
+        var lowerTask = report.tasks().stream().filter(t -> "lower".equals(t.kind())).findFirst().orElseThrow();
+        assertTrue("expected >= 4 L1 outputs, got " + lowerTask.outputs(), lowerTask.outputs() >= 4);
+        assertTrue("expected concurrent uploads >= 2, peak=" + peak.get(), peak.get() >= 2);
+        assertTrue("pipelined lower should report upload_wait phase", lowerTask.phases().containsKey("upload_wait"));
+        assertTrue(layout().level0().isEmpty());
+        var l1 = layout().level1();
+        for (int i = 1; i < l1.size(); i++)
+            assertTrue("L1 outputs must remain strictly sorted and disjoint", l1.get(i - 1).upper().compareTo(l1.get(i).lower()) < 0);
+        try (var leftover = java.nio.file.Files.list(tempDir)) {
+            assertEquals("no temporary files may remain", List.of(), leftover.toList());
+        }
+        verify(config, expected, 160);
+    }
+
+    @Test public void pipelinedLowerUploadFailurePropagatesAndCleansAllTempFiles() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public void put(String key, Path file) throws IOException {
+                int n = calls.incrementAndGet();
+                if (n == 2) throw new IOException("injected async upload failure");
+                try { Thread.sleep(30); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        objects = asyncObjects;
+        var tempDir = temporary.newFolder("lower-async-fail").toPath();
+        var settings = settings(1, 1 << 16, 1, 4);
+        var config = config(settings);
+        var expected = write(2, 160, 0, new Random(704), config);
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        long before = store.generation(shard);
+        var failed = Maintenance.runOnce(config, Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertTrue(String.valueOf(failed.failure()), failed.failure() != null
+                && failed.failure().contains("injected async upload failure"));
+        assertEquals("failed pipelined lower must publish nothing", before, store.generation(shard));
+        try (var leftover = java.nio.file.Files.list(tempDir)) {
+            assertEquals("no temporary files may remain after failure", List.of(), leftover.toList());
+        }
+        verify(config, expected, 160);
+    }
+
+    @Test public void leaseLostAfterCompletedFlushDoesNotWriteCheckpoint() throws Exception {
+        var config = config(settings(1, 1 << 16, 1));
+        var checkpointCalls = new java.util.concurrent.atomic.AtomicInteger();
+        store = new MemoryMetaStore() {
+            @Override public synchronized void writeCheckpoint(MetaStore.Shard target, Layout layout) {
+                checkpointCalls.incrementAndGet();
+                super.writeCheckpoint(target, layout);
+            }
+        };
+        ReliveClient.initialize(config, store);
+        var expected = write(1, 20, 0, new Random(705), config);
+        store.beforeAppend = (target, event) -> {
+            if (!(event instanceof LayoutEvent.Lower)) return;
+            store.beforeAppend = null;
+            store.advance(1_000_000);
+            assertTrue(store.acquire(target, "thief", 60_000).isPresent());
+        };
+        var tightCheckpoint = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                1, 1L << 40, 1L << 30, 1 << 16, 1, 60_000, 60_000, 0);
+        var report = Maintenance.runOnce(config(tightCheckpoint), Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects).get(0);
+        assertTrue(String.valueOf(report.failure()), report.failure() != null && report.failure().contains("lease"));
+        assertEquals("flush succeeded before lower lost lease", 1, report.tasks().size());
+        assertEquals("superseded maintainer must never write checkpoint", 0, checkpointCalls.get());
+        assertEquals(0L, store.head(shard).checkpoint());
+        verify(config(tightCheckpoint), expected, 20);
+    }
+
+    @Test public void checkpointFailureIsNotRetriedByCatchFallback() throws Exception {
+        var checkpointCalls = new java.util.concurrent.atomic.AtomicInteger();
+        store = new MemoryMetaStore() {
+            @Override public synchronized void writeCheckpoint(MetaStore.Shard target, Layout layout) {
+                checkpointCalls.incrementAndGet();
+                throw new IllegalStateException("checkpoint throttled");
+            }
+        };
+        var tightCheckpoint = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                100, 1L << 40, 1L << 30, 1 << 16, 1, 60_000, 60_000, 0);
+        var config = config(tightCheckpoint);
+        ReliveClient.initialize(config, store);
+        write(1, 10, 0, new Random(706), config);
+        var report = Maintenance.runOnce(config, Maintenance.Options.all(temporary.getRoot().toPath()),
+                store, objects).get(0);
+        assertTrue(String.valueOf(report.failure()), report.failure() != null && report.failure().contains("checkpoint throttled"));
+        assertEquals("failed checkpoint must not be invoked twice", 1, checkpointCalls.get());
+    }
+
+    @Test public void pipelinedLowerFallsBackToSingleDiskSlotAtLargeSstBytes() {
+        assertEquals(3, MaintenanceWorker.pipelinedDiskSlots(settings(1, 64L << 20, 1, 4)));
+        assertEquals(1, MaintenanceWorker.pipelinedDiskSlots(settings(1, 128L << 20, 1, 4)));
+        assertEquals(1, MaintenanceWorker.pipelinedDiskSlots(settings(1, 256L << 20, 1, 4)));
+        assertEquals(1, MaintenanceWorker.pipelinedDiskSlots(settings(1, 64L << 20, 1, 1)));
+        assertEquals(4, MaintenanceWorker.pipelinedDiskSlots(settings(1, 1L << 16, 1, 4)));
+    }
+
+    @Test public void pipelinedLowerDeadlineExpiryCleansAllTempFiles() throws Exception {
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+            @Override public void put(String key, Path file) throws IOException {
+                try { Thread.sleep(5_000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
+                super.put(key, file);
+            }
+        };
+        objects = asyncObjects;
+        var tempDir = temporary.newFolder("lower-async-timeout").toPath();
+        var config = config(settings(1, 1 << 16, 1, 4));
+        write(2, 120, 0, new Random(707), config);
+        assertNull(Maintenance.runOnce(config, new Maintenance.Options(List.of(), tempDir, true, false, false),
+                store, objects).get(0).failure());
+        var tight = new ReliveClientConfig.Maintenance(1, 1L << 40, 1L << 40, 1L << 30, 4, 1L << 20,
+                1, 1L << 40, 1L << 30, 1 << 16, 1_000_000, 1_000, 60_000, 0);
+        var failed = Maintenance.runOnce(config(tight), Maintenance.Options.all(tempDir), store, objects).get(0);
+        assertTrue(String.valueOf(failed.failure()), failed.failure() != null && failed.failure().contains("deadline"));
+        try (var leftover = java.nio.file.Files.list(tempDir)) {
+            assertEquals("no temporary files may remain after deadline expiry", List.of(), leftover.toList());
+        }
+    }
+
+    @Test public void pipelinedLowerWorksThroughMaintenanceDispatchWorker() throws Exception {
+        var asyncObjects = new MemoryObjectStore() {
+            @Override public boolean supportsAsyncPut() { return true; }
+        };
+        objects = asyncObjects;
+        var limits = settings(1, 1 << 16, 1, 4);
+        var config = config(limits);
+        var expected = write(2, 120, 0, new Random(708), config);
+        var report = distributed(limits, this::worker, 1);
+        assertNull(report.toString(), report.failure());
+        var lower = report.tasks().stream().filter(t -> "lower".equals(t.kind())).findFirst().orElseThrow();
+        assertTrue(lower.outputs() >= 2);
+        assertTrue(lower.phases().containsKey("upload_wait"));
+        assertTrue(layout().level0().isEmpty());
+        verify(config, expected, 120);
+    }
 }

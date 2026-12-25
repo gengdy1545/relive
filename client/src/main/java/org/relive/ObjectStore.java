@@ -8,6 +8,9 @@ interface ObjectStore extends AutoCloseable {
     /** Uploads a complete file and confirms its stored length. */
     void put(String key, Path file) throws IOException;
 
+    /** Whether concurrent {@link #put} calls are safe to overlap with merge work. */
+    default boolean supportsAsyncPut() { return false; }
+
     /** Opens an object of known length for range reads. */
     SortedRun.Input open(String key, long bytes) throws IOException;
 
