@@ -40,7 +40,8 @@ final class ProcessMetrics {
     static final Latency tailRead = new Latency();
 
     // ---- Sealed segment loads ----
-    static final LongAdder sealedLoads = new LongAdder(), sealedLoadBytes = new LongAdder(), sealedLocalLoads = new LongAdder();
+    static final LongAdder sealedLoads = new LongAdder(), sealedLoadBytes = new LongAdder(), sealedLocalLoads = new LongAdder(),
+            sealedStreamScans = new LongAdder(), sealedStreamBytes = new LongAdder();
 
     // ---- Decoding ----
     static final LongAdder decodedRecords = new LongAdder(), decodedRows = new LongAdder(), decodedBytes = new LongAdder();
@@ -60,11 +61,12 @@ final class ProcessMetrics {
             resourceEvictedBytes = new LongAdder(), blockEvictions = new LongAdder(), blockEvictedBytes = new LongAdder(),
             blockLoads = new LongAdder(), blockHits = new LongAdder(), blockLoadedBytes = new LongAdder();
 
-    // ---- Adaptive L1 tile prefetch & retired-run cache purge ----
+    // ---- Adaptive L1 tile prefetch & retired cache purge ----
     static final LongAdder prefetchTiles = new LongAdder(), prefetchBlocks = new LongAdder(),
             prefetchBytes = new LongAdder(), prefetchHits = new LongAdder(),
             prefetchWastedEvictions = new LongAdder(), prefetchBreakerTrips = new LongAdder(),
-            retiredRunsPurged = new LongAdder(), retiredBlocksPurged = new LongAdder();
+            retiredRunsPurged = new LongAdder(), retiredBlocksPurged = new LongAdder(),
+            retiredSegmentsPurged = new LongAdder();
 
     // ---- Transient memory ----
     /** Bytes read from files and not yet decoded or dropped. */
@@ -100,6 +102,8 @@ final class ProcessMetrics {
         out.put("sealed_loads", sealedLoads.sum());
         out.put("sealed_local_loads", sealedLocalLoads.sum());
         out.put("sealed_load_bytes", sealedLoadBytes.sum());
+        out.put("sealed_stream_scans", sealedStreamScans.sum());
+        out.put("sealed_stream_bytes", sealedStreamBytes.sum());
         out.put("decoded_records", decodedRecords.sum());
         out.put("decoded_rows", decodedRows.sum());
         out.put("materialized_rows", materializedRows.sum());
@@ -129,6 +133,7 @@ final class ProcessMetrics {
         out.put("prefetch_breaker_trips", prefetchBreakerTrips.sum());
         out.put("retired_runs_purged", retiredRunsPurged.sum());
         out.put("retired_blocks_purged", retiredBlocksPurged.sum());
+        out.put("retired_segments_purged", retiredSegmentsPurged.sum());
         out.put("in_flight_read_bytes", inFlightReadBytes.get());
         out.put("peak_in_flight_read_bytes", peakInFlightReadBytes.get());
         out.put("native_io", NativeIo.available());

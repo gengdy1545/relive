@@ -507,12 +507,16 @@ public final class ReliveClient implements AutoCloseable {
         metrics.queryMerge.record(System.nanoTime() - merging);
     }
 
+    /** Bounded JVM-wide helper concurrency for parallel cold sealed-segment probes in point waves. */
+    private static final java.util.concurrent.Semaphore SEALED_WAVE_HELPERS = new java.util.concurrent.Semaphore(16);
+
     /**
      * One query's segments and SSTs, pinned in the shared cache for its duration. Every file and descriptor comes from
      * the one layout the query took, and each segment is read only up to the bound this query fixed for it.
      */
     private final class Sources implements AutoCloseable {
         private final Protocol.Read request;
+        private final FileIndex fileIndex;
         private final long deadline;
         /** Growing segments shared across scans, and per-scan sealed segments and SSTs in key order. */
         private final List<Layout.Segment> growingSegments = new ArrayList<>();
@@ -528,6 +532,7 @@ public final class ReliveClient implements AutoCloseable {
             this.request = request;
             this.deadline = started + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().queryMaxMillis());
             var files = snapshot.layout.files();
+            this.fileIndex = files;
             long ts = request.ts();
             int active = 0, ready = 0, keptReady = 0;
             long now = System.nanoTime();
@@ -588,7 +593,7 @@ public final class ReliveClient implements AutoCloseable {
             for (var segment : growingSegments) needed.putIfAbsent(segment.id(), segment);
             for (var scanned : sealedSegments) for (var segment : scanned) needed.putIfAbsent(segment.id(), segment);
             var growing = new ArrayList<CompletableFuture<Void>>();
-            var sealed = new ArrayList<CompletableFuture<Void>>();
+            var sealedToLoad = new ArrayList<Layout.Segment>();
             Throwable failure = null;
             try {
                 for (var segment : needed.values()) {
@@ -600,10 +605,7 @@ public final class ReliveClient implements AutoCloseable {
                     } else {
                         metrics.accessed[ClientMetrics.SEALED].increment();
                         bounds.put(segment.id(), segment.length());
-                        if (!view.loadedThrough(segment)) sealed.add(CompletableFuture.runAsync(() -> {
-                            try { view.loadThrough(segment); }
-                            catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
-                        }, IO));
+                        if (!view.loadedThrough(segment)) sealedToLoad.add(segment);
                     }
                 }
             } catch (Throwable submitError) {
@@ -612,10 +614,32 @@ public final class ReliveClient implements AutoCloseable {
                 // Wait uninterruptibly for every submitted load so no background read outlives this query's pins.
                 failure = joinAll(growing, failure);
                 metrics.queryGrowing.record(System.nanoTime() - started);
-                failure = joinAll(sealed, failure);
-                metrics.querySealed.record(System.nanoTime() - started);
-                metrics.segmentNanos.add(System.nanoTime() - started);
             }
+            // Bound concurrent range-scan sealed loads to 4 at a time to cap transient raw read buffers.
+            if (failure == null && !sealedToLoad.isEmpty()) {
+                for (int off = 0; off < sealedToLoad.size() && failure == null; off += 4) {
+                    try { check(); }
+                    catch (IOException expired) { failure = expired; break; }
+                    int end = Math.min(sealedToLoad.size(), off + 4);
+                    var batch = new ArrayList<CompletableFuture<Void>>(end - off);
+                    try {
+                        for (int i = off; i < end; i++) {
+                            var seg = sealedToLoad.get(i);
+                            var view = views.get(seg.id());
+                            if (!view.loadedThrough(seg)) batch.add(CompletableFuture.runAsync(() -> {
+                                try { view.loadThrough(seg); }
+                                catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
+                            }, IO));
+                        }
+                    } catch (Throwable submitError) {
+                        failure = submitError;
+                    } finally {
+                        failure = joinAll(batch, failure);
+                    }
+                }
+            }
+            metrics.querySealed.record(System.nanoTime() - started);
+            metrics.segmentNanos.add(System.nanoTime() - started);
             rethrow(failure);
             check();
         }
@@ -647,19 +671,22 @@ public final class ReliveClient implements AutoCloseable {
         }
 
         private SegmentView pinSegment(Layout.Segment segment) throws IOException {
-            var pin = cache.pin(new CacheKey(storageId, segment.id()), SegmentView.class, () -> new SegmentView(
-                    SegmentWriter.path(directory, segment.id()), storageId, segment.id(), sameMount(segment),
-                    config.fileVisibilityTimeoutMillis(), IO, metrics.segmentIo, config.reads().adaptive()));
+            var pin = pinSegmentDirect(segment);
             synchronized (pins) { pins.add(pin); }
-            if (pin.reopened()) pin.get().rebuilding();
             return pin.get();
         }
 
-        private SegmentView pinSegmentIfPresent(Layout.Segment segment) {
-            var pin = cache.pinIfPresent(new CacheKey(storageId, segment.id()), SegmentView.class);
-            if (pin == null) return null;
-            synchronized (pins) { pins.add(pin); }
-            return pin.get();
+        private ReadCache.Pin<SegmentView> pinSegmentDirect(Layout.Segment segment) throws IOException {
+            long knownFinal = segment.sealed() ? segment.length() : -1L;
+            var pin = cache.pin(segmentCacheKey(storageId, segment.id()), SegmentView.class, () -> new SegmentView(
+                    SegmentWriter.path(directory, segment.id()), storageId, segment.id(), sameMount(segment),
+                    config.fileVisibilityTimeoutMillis(), IO, metrics.segmentIo, config.reads().adaptive(), knownFinal));
+            if (pin.reopened()) pin.get().rebuilding();
+            return pin;
+        }
+
+        private ReadCache.Pin<SegmentView> pinSegmentIfPresentDirect(Layout.Segment segment) {
+            return cache.pinIfPresent(segmentCacheKey(storageId, segment.id()), SegmentView.class);
         }
 
         /** Drains every future uninterruptibly so no background I/O outlives query pins, restoring any interrupt after. */
@@ -714,80 +741,166 @@ public final class ReliveClient implements AutoCloseable {
                     best[i] = merge(best[i], row);
                 }
             }
-            // Pass 2: check already-cached sealed segments without issuing storage I/O.
-            var accessedSealed = new java.util.HashSet<UUID>();
+            // Pass 2: check already-cached sealed segments without issuing storage I/O; release pins before Pass 3/4.
+            var accessedSealed = java.util.Collections.synchronizedSet(new java.util.HashSet<UUID>());
             @SuppressWarnings("unchecked")
             List<Layout.Segment>[] coldPerScan = new List[count];
-            for (int i = 0; i < count; i++) {
-                var candidates = sealedSegments.get(i);
-                if (candidates.isEmpty()) continue;
-                var ordered = new ArrayList<>(candidates);
-                ordered.sort(Comparator.comparingLong((Layout.Segment s) -> Math.min(ts, s.maxTs())).reversed());
-                String key = request.scans().get(i).lower();
-                for (var seg : ordered) {
-                    if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
-                    var view = views.get(seg.id());
-                    if (view == null) {
-                        view = pinSegmentIfPresent(seg);
-                        if (view != null) views.put(seg.id(), view);
-                    }
-                    if (view != null && view.loadedThrough(seg)) {
-                        if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
-                        best[i] = merge(best[i], view.newest(key, ts, seg.length()));
-                    } else {
-                        if (coldPerScan[i] == null) coldPerScan[i] = new ArrayList<>();
-                        coldPerScan[i].add(seg);
-                    }
-                }
-            }
-            // Pass 3: load only remaining uncached sealed segments that still qualify after Pass 2, in parallel.
-            var toLoad = new LinkedHashMap<UUID, Layout.Segment>();
-            for (int i = 0; i < count; i++) {
-                if (coldPerScan[i] == null) continue;
-                for (var seg : coldPerScan[i]) {
-                    if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
-                    toLoad.putIfAbsent(seg.id(), seg);
-                }
-            }
-            if (toLoad.isEmpty()) {
-                metrics.querySealed.record(0);
-            } else {
-                check();
-                long sealedStart = System.nanoTime();
-                var loads = new ArrayList<CompletableFuture<Void>>(toLoad.size());
-                Throwable failure = null;
-                try {
-                    for (var seg : toLoad.values()) {
-                        var view = views.get(seg.id());
-                        if (view == null) {
-                            view = pinSegment(seg);
-                            views.put(seg.id(), view);
+            var pass2Views = new java.util.HashMap<UUID, SegmentView>();
+            var pass2Pins = new ArrayList<ReadCache.Pin<SegmentView>>();
+            try {
+                for (int i = 0; i < count; i++) {
+                    var candidates = sealedSegments.get(i);
+                    if (candidates.isEmpty()) continue;
+                    var ordered = new ArrayList<>(candidates);
+                    ordered.sort(Comparator.comparingLong((Layout.Segment s) -> Math.min(ts, s.maxTs())).reversed()
+                            .thenComparing(Comparator.comparingLong(Layout.Segment::sealedAt).reversed())
+                            .thenComparing(Layout.Segment::id));
+                    String key = request.scans().get(i).lower();
+                    for (var seg : ordered) {
+                        if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
+                        var view = pass2Views.get(seg.id());
+                        if (view == null && !pass2Views.containsKey(seg.id())) {
+                            var pin = pinSegmentIfPresentDirect(seg);
+                            if (pin != null) {
+                                pass2Pins.add(pin);
+                                view = pin.get();
+                            }
+                            pass2Views.put(seg.id(), view);
                         }
-                        if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
-                        var target = view;
-                        if (!target.loadedThrough(seg)) loads.add(CompletableFuture.runAsync(() -> {
-                            try { target.loadThrough(seg); }
-                            catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
-                        }, IO));
+                        if (view != null && view.loadedThrough(seg)) {
+                            if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
+                            best[i] = merge(best[i], view.newest(key, ts, seg.length()));
+                        } else {
+                            if (coldPerScan[i] == null) coldPerScan[i] = new ArrayList<>();
+                            coldPerScan[i].add(seg);
+                        }
                     }
-                } catch (Throwable submitError) {
-                    failure = submitError;
-                } finally {
-                    failure = joinAll(loads, failure);
-                    long sealedElapsed = System.nanoTime() - sealedStart;
-                    metrics.querySealed.record(sealedElapsed);
-                    metrics.segmentNanos.add(sealedElapsed);
                 }
-                rethrow(failure);
-                check();
+            } finally {
+                for (var pin : pass2Pins) pin.close();
+            }
+            // Pass 3: probe remaining uncached sealed segments in descending-maxTs geometric waves (1 -> 2 -> 4)
+            // with immediate pin release and streaming fallback when the sealed backlog exceeds ReadCache's sealed cap.
+            var probedSealed = new java.util.HashSet<UUID>();
+            long sealedTotalNanos = 0L;
+            boolean ranAnySealedWave = false;
+            int waveLimit = 1;
+            while (true) {
+                var needed = new LinkedHashMap<UUID, Layout.Segment>();
                 for (int i = 0; i < count; i++) {
                     if (coldPerScan[i] == null) continue;
-                    String key = request.scans().get(i).lower();
                     for (var seg : coldPerScan[i]) {
+                        if (probedSealed.contains(seg.id())) continue;
                         if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
-                        best[i] = merge(best[i], views.get(seg.id()).newest(key, ts, seg.length()));
+                        needed.putIfAbsent(seg.id(), seg);
                     }
                 }
+                if (needed.isEmpty()) break;
+                ranAnySealedWave = true;
+                PointIO.check(deadline);
+                var orderedWave = new ArrayList<>(needed.values());
+                orderedWave.sort(Comparator.comparingLong((Layout.Segment s) -> Math.min(ts, s.maxTs())).reversed()
+                        .thenComparing(Comparator.comparingLong(Layout.Segment::sealedAt).reversed())
+                        .thenComparing(Layout.Segment::id));
+                int waveSize = Math.min(waveLimit, orderedWave.size());
+                var waveSegs = orderedWave.subList(0, waveSize);
+
+                record WaveTarget(Layout.Segment seg, int[] scanIndices, String[] keys) {}
+                var waveTargets = new ArrayList<WaveTarget>(waveSize);
+                for (var seg : waveSegs) {
+                    var idxList = new ArrayList<Integer>();
+                    for (int i = 0; i < count; i++) {
+                        if (coldPerScan[i] == null) continue;
+                        if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) continue;
+                        for (var cand : coldPerScan[i]) {
+                            if (cand.id().equals(seg.id())) { idxList.add(i); break; }
+                        }
+                    }
+                    int[] scanIdx = new int[idxList.size()];
+                    String[] keys = new String[idxList.size()];
+                    for (int k = 0; k < scanIdx.length; k++) {
+                        scanIdx[k] = idxList.get(k);
+                        keys[k] = request.scans().get(scanIdx[k]).lower();
+                    }
+                    waveTargets.add(new WaveTarget(seg, scanIdx, keys));
+                }
+
+                long waveStart = System.nanoTime();
+                var waveResults = new SortedRun.Row[waveTargets.size()][];
+                Throwable failure = null;
+                if (waveTargets.size() == 1) {
+                    try {
+                        var t = waveTargets.get(0);
+                        waveResults[0] = probeColdSealed(t.seg(), t.keys(), ts, accessedSealed);
+                    } catch (Throwable err) {
+                        failure = err;
+                    }
+                } else {
+                    var owner = Thread.currentThread();
+                    var next = new java.util.concurrent.atomic.AtomicInteger();
+                    var waveFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+                    Runnable work = () -> {
+                        try {
+                            while (waveFailure.get() == null) {
+                                if (owner.isInterrupted()) {
+                                    waveFailure.compareAndSet(null, new IOException("Interrupted during point read"));
+                                    break;
+                                }
+                                int idx = next.getAndIncrement();
+                                if (idx >= waveTargets.size()) break;
+                                PointIO.check(deadline);
+                                var t = waveTargets.get(idx);
+                                waveResults[idx] = probeColdSealed(t.seg(), t.keys(), ts, accessedSealed);
+                            }
+                        } catch (Throwable err) {
+                            waveFailure.compareAndSet(null, err);
+                        }
+                    };
+                    var helpers = new CompletableFuture<?>[waveTargets.size() - 1];
+                    try {
+                        for (int h = 0; h < helpers.length; h++) {
+                            if (!SEALED_WAVE_HELPERS.tryAcquire()) break;
+                            try {
+                                helpers[h] = CompletableFuture.runAsync(work, IO);
+                            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                                break;
+                            } finally {
+                                if (helpers[h] == null) SEALED_WAVE_HELPERS.release();
+                            }
+                        }
+                        work.run();
+                    } finally {
+                        for (var helper : helpers) {
+                            if (helper != null) {
+                                try { helper.join(); }
+                                catch (Throwable err) { waveFailure.compareAndSet(null, err); }
+                                finally { SEALED_WAVE_HELPERS.release(); }
+                            }
+                        }
+                    }
+                    failure = waveFailure.get();
+                }
+                long waveElapsed = System.nanoTime() - waveStart;
+                sealedTotalNanos += waveElapsed;
+                rethrow(failure);
+                PointIO.check(deadline);
+                for (int w = 0; w < waveTargets.size(); w++) {
+                    var t = waveTargets.get(w);
+                    var rows = waveResults[w];
+                    if (rows == null) throw new IOException("Incomplete sealed-segment wave probe");
+                    probedSealed.add(t.seg().id());
+                    for (int k = 0; k < t.scanIndices().length; k++) {
+                        int scanIdx = t.scanIndices()[k];
+                        best[scanIdx] = merge(best[scanIdx], rows[k]);
+                    }
+                }
+                waveLimit = Math.min(4, waveLimit * 2);
+            }
+            if (ranAnySealedWave) {
+                metrics.querySealed.record(sealedTotalNanos);
+                metrics.segmentNanos.add(sealedTotalNanos);
+            } else {
+                metrics.querySealed.record(0);
             }
             // Pass 4: probe L0/L1 SSTs (existing short-circuit & optional batched L1 resolution).
             long sstStarted = System.nanoTime();
@@ -811,6 +924,44 @@ public final class ReliveClient implements AutoCloseable {
             }
             metrics.querySst.record(System.nanoTime() - sstStarted);
             return answers;
+        }
+
+        private SortedRun.Row[] probeColdSealed(Layout.Segment seg, String[] keys, long ts,
+                                                java.util.Set<UUID> accessedSealed) throws IOException {
+            if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
+            // Branch A: already present in ReadCache (e.g., cached while ACTIVE or loaded concurrently) — load in place
+            // so the shared SegmentView learns finalLength and truncates any unforced suffix.
+            var existing = pinSegmentIfPresentDirect(seg);
+            if (existing != null) {
+                try (existing) {
+                    var view = existing.get();
+                    if (!view.loadedThrough(seg)) view.loadThrough(seg);
+                    return probeSegmentView(view, keys, ts, seg.length());
+                }
+            }
+            // Branch B: cache-eligible newest sealed segment within ReadCache's sealed budget cap.
+            long estBytes = FileIndex.estimatedSealedBytes(seg);
+            if (fileIndex.isSealedCacheEligible(seg, cache.sealedBudget()) && cache.tryReserveSealedLoad(estBytes)) {
+                try {
+                    try (var pin = pinSegmentDirect(seg)) {
+                        var view = pin.get();
+                        if (!view.loadedThrough(seg)) view.loadThrough(seg);
+                        return probeSegmentView(view, keys, ts, seg.length());
+                    }
+                } finally {
+                    cache.releaseSealedLoad(estBytes);
+                }
+            }
+            // Branch C: uncached streaming scan — avoids ReadCache thrashing & SegmentPointIndex CPU burn on backlogs.
+            return SealedPointScanner.scan(SegmentWriter.path(directory, seg.id()), storageId, seg,
+                    config.fileVisibilityTimeoutMillis(), metrics.segmentIo, config.reads().adaptive(),
+                    keys, ts, deadline);
+        }
+
+        private static SortedRun.Row[] probeSegmentView(SegmentView view, String[] keys, long ts, long bound) {
+            var out = new SortedRun.Row[keys.length];
+            for (int k = 0; k < keys.length; k++) out[k] = view.newest(keys[k], ts, bound);
+            return out;
         }
 
         private SortedRun.Row merge(SortedRun.Row best, SortedRun.Row row) throws IOException {
@@ -945,6 +1096,10 @@ public final class ReliveClient implements AutoCloseable {
 
     private record CacheKey(UUID storage, Object file) {}
     private record RunKey(UUID file, int level) {}
+
+    static Object segmentCacheKey(UUID storageId, UUID segmentId) {
+        return new CacheKey(storageId, segmentId);
+    }
 
     static Object runCacheKey(UUID storageId, UUID runId, int level) {
         return new CacheKey(storageId, new RunKey(runId, level));

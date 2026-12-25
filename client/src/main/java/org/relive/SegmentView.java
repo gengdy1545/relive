@@ -73,19 +73,33 @@ final class SegmentView implements ReadCache.Resource {
      */
     SegmentView(Path path, UUID storage, UUID segment, boolean sameMount, int visibilityTimeoutMillis, Executor executor,
                 CfsIo io, boolean adaptive) {
+        this(path, storage, segment, sameMount, visibilityTimeoutMillis, executor, io, adaptive, -1L);
+    }
+
+    /** Creates a view, optionally pre-initialized with a known seal length so kind and rebuild telemetry stay exact. */
+    SegmentView(Path path, UUID storage, UUID segment, boolean sameMount, int visibilityTimeoutMillis, Executor executor,
+                CfsIo io, boolean adaptive, long knownFinalLength) {
         this(path, adaptive && storage != null ? LocalSegments.find(storage, segment, path) : null, sameMount,
-                visibilityTimeoutMillis, executor, adaptive, local -> new SegmentFile(path, local, io, visibilityTimeoutMillis));
+                visibilityTimeoutMillis, executor, adaptive, local -> new SegmentFile(path, local, io, visibilityTimeoutMillis),
+                knownFinalLength);
     }
 
     /** Binds a segment's tail policy to its file accessor and optional local writer. */
     SegmentView(Path path, LocalSegments.Handle local, boolean sameMount, int visibilityTimeoutMillis, Executor executor,
                 boolean adaptive, java.util.function.Function<LocalSegments.Handle, SegmentFile> files) {
+        this(path, local, sameMount, visibilityTimeoutMillis, executor, adaptive, files, -1L);
+    }
+
+    private SegmentView(Path path, LocalSegments.Handle local, boolean sameMount, int visibilityTimeoutMillis, Executor executor,
+                        boolean adaptive, java.util.function.Function<LocalSegments.Handle, SegmentFile> files,
+                        long knownFinalLength) {
         this.path = path;
         this.visibilityTimeoutMillis = visibilityTimeoutMillis;
         this.adaptive = adaptive;
         this.local = local;
         this.sameMount = adaptive && local == null && sameMount;
         this.file = files.apply(local);
+        if (knownFinalLength >= SegmentFormat.HEADER_BYTES) this.finalLength = knownFinalLength;
         // A writer sharing this host's superblock updates its page cache and file size before it forces, so a size
         // sampled after the query began covers every acknowledged record, as a read from the server would.
         this.fresh = new Coalescer<>(executor, () -> !adaptive ? extendAligned()

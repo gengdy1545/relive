@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -86,8 +87,32 @@ final class ReadCache {
                 if (released) return;
                 released = true;
             }
-            synchronized (slot) { slot.pins--; slot.touched = clock.incrementAndGet(); }
-            trim();
+            boolean becameIdle;
+            Kind idleKind;
+            Resource retiredClosed = null;
+            Kind retiredKind = null;
+            long retiredWeight = 0;
+            synchronized (slot) {
+                syncAccountingLocked(slot);
+                idleKind = slot.accountedKind;
+                slot.pins--;
+                slot.touched = clock.incrementAndGet();
+                becameIdle = slot.pins == 0;
+                if (becameIdle && slot.retired && slot.resource != null && slot.loading == null) {
+                    retiredClosed = slot.resource;
+                    retiredKind = slot.accountedKind;
+                    retiredWeight = slot.accountedWeight;
+                    slot.resource = null;
+                    syncAccountingLocked(slot);
+                    slots.remove(slot.key, slot);
+                }
+            }
+            if (retiredClosed != null) {
+                recordRetiredClosed(retiredKind, retiredWeight);
+                try { retiredClosed.close(); } catch (IOException ignored) { /* retired */ }
+                return;
+            }
+            trim(becameIdle, idleKind);
         }
     }
 
@@ -98,6 +123,8 @@ final class ReadCache {
         int pins;
         long touched;
         long accountedWeight;
+        Kind accountedKind;
+        boolean retired;
 
         Slot(Object key) { this.key = key; }
     }
@@ -117,12 +144,17 @@ final class ReadCache {
     private final AtomicLong clock = new AtomicLong();
     // Starts one interval back, so the first release may trim; only differences of nanoTime readings are compared.
     private final AtomicLong lastTrim = new AtomicLong(System.nanoTime() - TRIM_INTERVAL_NANOS);
+    private final AtomicBoolean trimming = new AtomicBoolean();
+    private final AtomicBoolean trimRequested = new AtomicBoolean();
+    private volatile long lastUnrecoverableTotalNanos = System.nanoTime() - TRIM_INTERVAL_NANOS;
     private volatile long budget;
     private volatile long blockBytes;
     /** Resource bytes at the last trim; blocks yield to them. */
     private volatile long resourceBytes;
-    /** Incremental open/close resource weight so headroom gates never lag 50 ms behind bursts of SST opens. */
+    /** Incremental open/close resource weight so headroom gates never lag 50 ms behind bursts of SST/segment opens. */
     private final AtomicLong liveResourceBytes = new AtomicLong();
+    private final AtomicLong liveSealedBytes = new AtomicLong();
+    private final AtomicLong inFlightSealedBytes = new AtomicLong();
     private volatile boolean hasBlockEviction;
     private volatile long lastBlockEvictionNanos;
     private final AtomicLong speculativeBlockBytes = new AtomicLong();
@@ -185,11 +217,7 @@ final class ReadCache {
                 synchronized (slot) {
                     slot.loading = null;
                     slot.resource = opened;
-                    if (failure == null) {
-                        long weight = opened.weight();
-                        slot.accountedWeight = weight;
-                        liveResourceBytes.addAndGet(weight);
-                    }
+                    if (failure == null) syncAccountingLocked(slot);
                 }
                 if (failure == null) {
                     loading.complete(opened);
@@ -199,69 +227,174 @@ final class ReadCache {
             }
             try {
                 return new Pin<>(slot, type.cast(Futures.join(loading)), reopened);
-            } catch (IOException | RuntimeException failed) {
+            } catch (IOException | RuntimeException | Error failed) {
+                Resource retiredClosed = null;
+                Kind retiredKind = null;
+                long retiredWeight = 0;
                 synchronized (slot) {
                     slot.pins--;
-                    if (slot.pins == 0 && slot.resource == null && slot.loading == null) slots.remove(key, slot);
+                    if (slot.pins == 0 && slot.loading == null) {
+                        if (slot.resource == null) {
+                            slots.remove(key, slot);
+                        } else if (slot.retired) {
+                            syncAccountingLocked(slot);
+                            retiredClosed = slot.resource;
+                            retiredKind = slot.accountedKind;
+                            retiredWeight = slot.accountedWeight;
+                            slot.resource = null;
+                            syncAccountingLocked(slot);
+                            slots.remove(key, slot);
+                        }
+                    }
+                }
+                if (retiredClosed != null) {
+                    recordRetiredClosed(retiredKind, retiredWeight);
+                    try { retiredClosed.close(); } catch (IOException ignored) { /* retired */ }
                 }
                 throw failed;
             }
         }
     }
 
-    /** Closes idle resources until they fit their share and the open limit; sealed and SST resources go first. */
-    private void trim() {
+    private static int evictionRank(Kind kind) {
+        return switch (kind) {
+            case SEALED_SEGMENT -> 0;
+            case SST, OTHER -> 1;
+            case ACTIVE_SEGMENT -> 2;
+        };
+    }
+
+    /** Under {@code synchronized (slot)}: syncs live resource and sealed-segment byte accounting atomically. */
+    private void syncAccountingLocked(Slot slot) {
+        Resource r = slot.resource;
+        long newWeight = r == null ? 0L : r.weight();
+        Kind newKind = r == null ? null : r.kind();
+        long oldWeight = slot.accountedWeight;
+        Kind oldKind = slot.accountedKind;
+        long delta = newWeight - oldWeight;
+        if (delta != 0) {
+            slot.accountedWeight = newWeight;
+            liveResourceBytes.addAndGet(delta);
+        }
+        if (oldKind != newKind) {
+            if (oldKind == Kind.SEALED_SEGMENT) liveSealedBytes.addAndGet(-oldWeight);
+            if (newKind == Kind.SEALED_SEGMENT) liveSealedBytes.addAndGet(newWeight);
+            slot.accountedKind = newKind;
+        } else if (newKind == Kind.SEALED_SEGMENT && delta != 0) {
+            liveSealedBytes.addAndGet(delta);
+        }
+    }
+
+    /** Dedicated budget cap for cached sealed segments (25% of cache budget) so sealed bursts never evict SSTs/blocks. */
+    long sealedBudget() { return budget / 4; }
+
+    /** Non-blocking reservation for loading an uncached cache-eligible sealed segment into ReadCache. */
+    boolean tryReserveSealedLoad(long estBytes) {
+        if (estBytes <= 0) return false;
+        long cap = sealedBudget();
+        if (estBytes > cap) return false;
+        while (true) {
+            long inFlight = inFlightSealedBytes.get();
+            if (liveSealedBytes.get() + inFlight + estBytes > cap) return false;
+            if (inFlightSealedBytes.compareAndSet(inFlight, inFlight + estBytes)) return true;
+        }
+    }
+
+    void releaseSealedLoad(long estBytes) {
+        if (estBytes > 0) inFlightSealedBytes.addAndGet(-estBytes);
+    }
+
+    long liveSealedBytes() { return liveSealedBytes.get(); }
+
+    /**
+     * Closes idle resources until they fit their share, the sealed-segment cap, and the open limit.
+     * Eviction priority: {@code SEALED_SEGMENT} (0) < {@code SST/OTHER} (1) < {@code ACTIVE_SEGMENT} (2), LRU within tier.
+     */
+    private void trim(boolean becameIdle, Kind idleKind) {
         long now = System.nanoTime();
-        long last = lastTrim.get();
-        // Weights grow only during pinned reads; scanning every release is unnecessary.
-        if (now - last < TRIM_INTERVAL_NANOS && slots.size() <= MAX_OPEN || !lastTrim.compareAndSet(last, now)) return;
+        long share = budget - budget / 8;
+        long sealedShare = sealedBudget();
+        boolean sealedUrgent = becameIdle && idleKind == Kind.SEALED_SEGMENT && liveSealedBytes.get() > sealedShare;
+        boolean totalUrgent = becameIdle && liveResourceBytes.get() > share
+                && (now - lastUnrecoverableTotalNanos >= TRIM_INTERVAL_NANOS);
+        boolean urgent = slots.size() > MAX_OPEN || sealedUrgent || totalUrgent;
+        if (!urgent && now - lastTrim.get() < TRIM_INTERVAL_NANOS) return;
+        if (!trimming.compareAndSet(false, true)) {
+            if (urgent) trimRequested.set(true);
+            return;
+        }
+        runTrimPasses();
+        if (trimRequested.getAndSet(false) && trimming.compareAndSet(false, true)) {
+            runTrimPasses();
+        }
+    }
+
+    private void runTrimPasses() {
+        int pass = 0;
+        try {
+            do {
+                trimOnce();
+            } while (pass++ == 0 && trimRequested.getAndSet(false));
+        } finally {
+            trimming.set(false);
+        }
+    }
+
+    private void trimOnce() {
+        long now = System.nanoTime();
+        lastTrim.set(now);
+        long share = budget - budget / 8;
+        long sealedShare = sealedBudget();
         long total = 0, pinned = 0;
         int open = 0;
         long[] kinds = new long[Kind.values().length];
-        record Idle(Slot slot, int rank, long touched) {}
+        record Idle(Slot slot, Kind kind, int rank, long touched, long weight) {}
         var idle = new ArrayList<Idle>();
         for (var slot : slots.values()) {
             synchronized (slot) {
                 if (slot.resource == null) continue;
-                long weight = slot.resource.weight();
-                long delta = weight - slot.accountedWeight;
-                if (delta != 0) {
-                    slot.accountedWeight = weight;
-                    liveResourceBytes.addAndGet(delta);
-                }
+                syncAccountingLocked(slot);
+                long weight = slot.accountedWeight;
+                Kind kind = slot.accountedKind;
                 total += weight;
-                kinds[slot.resource.kind().ordinal()] += weight;
+                kinds[kind.ordinal()] += weight;
                 open++;
-                // Kind and recency are captured here: both may change while the list is sorted.
-                if (slot.pins == 0) idle.add(new Idle(slot, slot.resource.kind() == Kind.ACTIVE_SEGMENT ? 1 : 0, slot.touched));
+                // Kind, weight, and recency are captured here so Loop 2 accounting stays exact and non-negative.
+                if (slot.pins == 0) idle.add(new Idle(slot, kind, evictionRank(kind), slot.touched, weight));
                 else pinned += weight;
             }
         }
-        long share = budget - budget / 8;
-        if (total > share || open > MAX_OPEN) {
-            // Inactive kinds first, each least recently used first.
+        long sealedHeld = kinds[Kind.SEALED_SEGMENT.ordinal()];
+        int evictedCount = 0;
+        if (sealedHeld > sealedShare || total > share || open > MAX_OPEN) {
             idle.sort(Comparator.comparingInt(Idle::rank).thenComparingLong(Idle::touched));
             for (var candidate : idle) {
+                boolean overTotal = total > share || open > MAX_OPEN;
+                boolean overSealed = candidate.rank() == 0 && sealedHeld > sealedShare;
+                if (!overTotal && !overSealed) break;
                 var slot = candidate.slot();
-                if (total <= share && open <= MAX_OPEN) break;
                 Resource evicted;
-                long weight;
+                Kind actualKind;
+                long actualWeight;
                 synchronized (slot) {
                     if (slot.pins != 0 || slot.resource == null) continue;
+                    syncAccountingLocked(slot);
+                    actualKind = slot.accountedKind;
+                    if (!overTotal && actualKind != Kind.SEALED_SEGMENT) continue;
                     evicted = slot.resource;
-                    weight = evicted.weight();
-                    long accounted = slot.accountedWeight;
-                    total -= weight;
-                    kinds[evicted.kind().ordinal()] -= weight;
-                    open--;
+                    actualWeight = slot.accountedWeight;
                     slot.resource = null;
-                    slot.accountedWeight = 0;
-                    liveResourceBytes.addAndGet(-accounted);
+                    syncAccountingLocked(slot);
                     slots.remove(slot.key, slot);
                 }
-                remember(slot.key, evicted.kind());
-                ProcessMetrics.resourceEvictedBytes.add(weight);
-                (switch (evicted.kind()) {
+                evictedCount++;
+                total -= candidate.weight();
+                kinds[candidate.kind().ordinal()] -= candidate.weight();
+                if (candidate.kind() == Kind.SEALED_SEGMENT) sealedHeld -= candidate.weight();
+                open--;
+                remember(slot.key, actualKind);
+                ProcessMetrics.resourceEvictedBytes.add(actualWeight);
+                (switch (actualKind) {
                     case ACTIVE_SEGMENT -> ProcessMetrics.activeEvictions;
                     case SEALED_SEGMENT -> ProcessMetrics.sealedEvictions;
                     default -> ProcessMetrics.sstEvictions;
@@ -270,7 +403,8 @@ final class ReadCache {
                 try { evicted.close(); } catch (IOException ignored) { /* a later use reopens it */ }
             }
         }
-        resourceBytes = total;
+        if (total > share && evictedCount == 0) lastUnrecoverableTotalNanos = now;
+        resourceBytes = Math.max(0L, total);
         long blocksHeld;
         synchronized (blocks) {
             evictBlocks();
@@ -281,7 +415,7 @@ final class ReadCache {
             pinnedBytes = pinned;
             openResources = open;
             trims++;
-            long held = total + blocksHeld, over = held - budget;
+            long held = resourceBytes + blocksHeld, over = held - budget;
             peakTotal = Math.max(peakTotal, held);
             if (over > 0) {
                 if (overSince < 0) overSince = now;
@@ -513,9 +647,20 @@ final class ReadCache {
         }
     }
 
+    private void recordRetiredClosed(Kind kind, long weight) {
+        if (kind == Kind.SEALED_SEGMENT || kind == Kind.ACTIVE_SEGMENT) ProcessMetrics.retiredSegmentsPurged.increment();
+        else ProcessMetrics.retiredRunsPurged.increment();
+        resourceBytes = Math.max(0L, liveResourceBytes.get());
+        synchronized (this) {
+            if (kind != null) byKind[kind.ordinal()] = Math.max(0L, byKind[kind.ordinal()] - weight);
+            openResources = Math.max(0L, openResources - 1);
+        }
+    }
+
     /**
-     * Purges cached blocks and idle SST resources belonging to runs retired by compaction/lower once no older
-     * layout snapshot remains held. Never increments eviction counters or trips the eviction cooldown gate.
+     * Purges cached blocks and idle SST or segment resources retired by compaction/flush once no older layout snapshot
+     * remains held. Pinned resources are marked retired and closed immediately on final unpin. Never increments
+     * eviction counters or trips the eviction cooldown gate.
      */
     void purgeRuns(Collection<?> runKeys) {
         if (runKeys == null || runKeys.isEmpty()) return;
@@ -536,29 +681,45 @@ final class ReadCache {
             }
         }
         if (blocksRemoved > 0) ProcessMetrics.retiredBlocksPurged.add(blocksRemoved);
-        long runsClosed = 0;
+        long runsClosed = 0, segmentsClosed = 0;
+        long[] kindRemoved = new long[Kind.values().length];
         for (var runKey : runKeys) {
             var slot = slots.get(runKey);
             if (slot == null) continue;
             Resource closed = null;
+            Kind closedKind = null;
+            long closedWeight = 0;
             synchronized (slot) {
+                if (slots.get(runKey) != slot) continue;
                 if (slot.pins == 0 && slot.resource != null && slot.loading == null) {
+                    syncAccountingLocked(slot);
                     closed = slot.resource;
-                    long accounted = slot.accountedWeight;
+                    closedKind = slot.accountedKind;
+                    closedWeight = slot.accountedWeight;
                     slot.resource = null;
-                    slot.accountedWeight = 0;
-                    liveResourceBytes.addAndGet(-accounted);
+                    syncAccountingLocked(slot);
                     slots.remove(slot.key, slot);
+                } else if (slot.resource != null || slot.loading != null) {
+                    slot.retired = true;
                 }
             }
             if (closed != null) {
-                runsClosed++;
-                try { closed.close(); } catch (IOException ignored) { /* retired run */ }
+                if (closedKind == Kind.SEALED_SEGMENT || closedKind == Kind.ACTIVE_SEGMENT) segmentsClosed++;
+                else runsClosed++;
+                if (closedKind != null) kindRemoved[closedKind.ordinal()] += closedWeight;
+                try { closed.close(); } catch (IOException ignored) { /* retired */ }
             }
         }
-        if (runsClosed > 0) {
+        long totalClosed = runsClosed + segmentsClosed;
+        if (totalClosed > 0) {
             resourceBytes = Math.max(0L, liveResourceBytes.get());
-            ProcessMetrics.retiredRunsPurged.add(runsClosed);
+            if (runsClosed > 0) ProcessMetrics.retiredRunsPurged.add(runsClosed);
+            if (segmentsClosed > 0) ProcessMetrics.retiredSegmentsPurged.add(segmentsClosed);
+            synchronized (this) {
+                for (int i = 0; i < kindRemoved.length; i++)
+                    if (kindRemoved[i] > 0) byKind[i] = Math.max(0L, byKind[i] - kindRemoved[i]);
+                openResources = Math.max(0L, openResources - totalClosed);
+            }
         }
     }
 

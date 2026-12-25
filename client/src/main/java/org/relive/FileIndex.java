@@ -3,7 +3,10 @@ package org.relive;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 
 /**
@@ -19,22 +22,64 @@ import java.util.function.Function;
 final class FileIndex {
     private final List<Layout.Segment> growing;
     private final Intervals<Layout.Segment> sealed;
+    private final List<Layout.Segment> sealedNewestFirst;
+    private final long totalEstSealedBytes;
     private final Intervals<Layout.Run> level0;
     /** Nonoverlapping, so ordered by both bounds. */
     private final Layout.Run[] level1;
 
+    private record EligibleCache(long budget, Set<UUID> ids) {}
+    private volatile EligibleCache eligibleCache;
+
     FileIndex(Layout layout) {
         var growing = new ArrayList<Layout.Segment>();
         var sealed = new ArrayList<Layout.Segment>();
+        long estSealed = 0L;
         for (var segment : layout.segments()) {
             if (segment.ready() || segment.active()) growing.add(segment);
-            else if (segment.sealed() && !segment.empty()) sealed.add(segment);
+            else if (segment.sealed() && !segment.empty()) {
+                sealed.add(segment);
+                estSealed += estimatedSealedBytes(segment);
+            }
         }
         this.growing = List.copyOf(growing);
         this.sealed = new Intervals<>(sealed, Layout.Segment::lower, Layout.Segment::upper);
+        var newest = new ArrayList<>(sealed);
+        newest.sort(Comparator.comparingLong(Layout.Segment::maxTs).reversed()
+                .thenComparing(Comparator.comparingLong(Layout.Segment::sealedAt).reversed())
+                .thenComparing(Layout.Segment::id));
+        this.sealedNewestFirst = List.copyOf(newest);
+        this.totalEstSealedBytes = estSealed;
         this.level0 = new Intervals<>(layout.level0(), Layout.Run::lower, Layout.Run::upper);
         this.level1 = layout.level1().toArray(Layout.Run[]::new);
         java.util.Arrays.sort(this.level1, Comparator.comparing(Layout.Run::lower));
+    }
+
+    /** Estimated decoded {@link SegmentPointIndex} footprint for cache budgeting. */
+    static long estimatedSealedBytes(Layout.Segment segment) {
+        return Math.max(4096L, segment.length() + 44L * segment.rows());
+    }
+
+    /**
+     * Whether {@code segment} belongs to the newest-sealed prefix that fits inside {@code sealedBudget}.
+     * Zero allocation on the common path when all sealed segments fit in {@code sealedBudget}.
+     */
+    boolean isSealedCacheEligible(Layout.Segment segment, long sealedBudget) {
+        if (sealedBudget <= 0) return false;
+        if (totalEstSealedBytes <= sealedBudget) return true;
+        var cached = eligibleCache;
+        if (cached != null && cached.budget() == sealedBudget) return cached.ids().contains(segment.id());
+        var ids = new HashSet<UUID>();
+        long used = 0L;
+        for (var s : sealedNewestFirst) {
+            long est = estimatedSealedBytes(s);
+            if (used + est > sealedBudget) continue;
+            used += est;
+            ids.add(s.id());
+        }
+        var built = new EligibleCache(sealedBudget, Set.copyOf(ids));
+        eligibleCache = built;
+        return built.ids().contains(segment.id());
     }
 
     List<Layout.Segment> growing() { return growing; }

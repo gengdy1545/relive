@@ -180,6 +180,7 @@ final class LayoutCache {
         private final ArrayDeque<Retired> retiredRuns = new ArrayDeque<>();
         private volatile boolean hasRetired;
         private static final int MAX_RETIRED_BATCHES = 256;
+        private static final int MAX_RETIRED_KEYS = 16_384;
         private volatile Snapshot current;
         /** When a read last asked for this entry's layout, for the budget's eviction order. */
         private volatile long lastUsed = System.nanoTime();
@@ -470,11 +471,23 @@ final class LayoutCache {
                             absent.put(segment.id(), installed.headStarted);
                     }
                     if (scope.storage() != null) {
-                        var newlyRetired = removedRunKeys(scope.storage(), installed.layout, layout);
+                        var newlyRetired = removedCacheKeys(scope.storage(), installed.layout, layout);
                         if (newlyRetired != null && !newlyRetired.isEmpty()) {
                             // Enqueue under Entry monitor so retiredRuns stays strictly ordered by generation.
                             synchronized (retiredRuns) {
-                                while (retiredRuns.size() >= MAX_RETIRED_BATCHES) retiredRuns.pollFirst();
+                                while (retiredRuns.size() >= MAX_RETIRED_BATCHES) {
+                                    var oldest = retiredRuns.pollFirst();
+                                    var second = retiredRuns.pollFirst();
+                                    if (second == null) break;
+                                    var merged = new HashSet<Object>(second.cacheKeys());
+                                    if (merged.size() < MAX_RETIRED_KEYS) {
+                                        for (var key : oldest.cacheKeys()) {
+                                            if (merged.size() >= MAX_RETIRED_KEYS) break;
+                                            merged.add(key);
+                                        }
+                                    }
+                                    retiredRuns.addFirst(new Retired(second.generation(), merged));
+                                }
                                 retiredRuns.addLast(new Retired(layout.generation(), newlyRetired));
                                 hasRetired = true;
                             }
@@ -502,9 +515,15 @@ final class LayoutCache {
             return true;
         }
 
-        private static Set<Object> removedRunKeys(UUID storageId, Layout before, Layout after) {
+        private static Set<Object> removedCacheKeys(UUID storageId, Layout before, Layout after) {
             Set<Object> removed = null;
-            // Zero-allocation fast path for Ready/Rotate/Seal/Flush where L0/L1 lists are unchanged or append-only.
+            // Zero-allocation fast path for Ready/Rotate/Seal where segments are added/updated in place and L0/L1 are unchanged.
+            for (var segment : before.segments()) {
+                if (after.segment(segment.id()) == null) {
+                    if (removed == null) removed = new HashSet<>();
+                    removed.add(ReliveClient.segmentCacheKey(storageId, segment.id()));
+                }
+            }
             if (!before.level0().isEmpty() && !isPrefixById(before.level0(), after.level0())) {
                 var live0 = new HashSet<UUID>(after.level0().size() * 2 + 1);
                 for (var run : after.level0()) live0.add(run.id());
