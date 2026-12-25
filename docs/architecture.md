@@ -141,7 +141,7 @@ A remote reader can observe complete bytes from a write whose force failed until
 
 ### File pruning
 
-READY and ACTIVE segments have no pruning statistics. Sealed segments and SSTs are selected by key bounds and minimum timestamp; oversized segment keys leave the corresponding bound explicitly null. Point reads also use SST Bloom filters and maximum timestamps. Each layout owns its derived file index: interval lookups for overlapping sealed segments and L0 files, binary search for disjoint L1 files.
+READY and ACTIVE segments have no pruning statistics. Sealed segments and SSTs are selected by key bounds and minimum timestamp; oversized segment keys leave the corresponding bound explicitly null. Point reads also use SST Bloom filters and maximum timestamps, probing growing segments and already-cached sealed segments first (newest `maxTs` first) and loading cold sealed segments only when no strictly newer version already rules them out (`best.ts() > min(ts, seg.maxTs())`), which preserves duplicate-timestamp conflict detection while avoiding unnecessary sealed-segment I/O on fresh point lookups. Each layout owns its derived file index: interval lookups for overlapping sealed segments and L0 files, binary search for disjoint L1 files.
 
 Readers check file statistics as files are opened or decoded; flush checks every input statistic. A mismatch fails the operation. A wrong descriptor that excludes a file cannot be detected by the read that skipped it.
 

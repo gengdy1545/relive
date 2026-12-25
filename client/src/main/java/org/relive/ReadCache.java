@@ -145,6 +145,19 @@ final class ReadCache {
     /** The process cache, or null before any client opened it. */
     static ReadCache shared() { return shared; }
 
+    /** Pins an already-loaded resource without triggering an open or inserting a slot on miss. */
+    <T extends Resource> Pin<T> pinIfPresent(Object key, Class<T> type) {
+        var slot = slots.get(key);
+        if (slot == null) return null;
+        synchronized (slot) {
+            if (slots.get(key) != slot || slot.resource == null) return null;
+            var resource = type.cast(slot.resource);
+            slot.pins++;
+            slot.touched = clock.incrementAndGet();
+            return new Pin<>(slot, resource, false);
+        }
+    }
+
     <T extends Resource> Pin<T> pin(Object key, Class<T> type, Opener<T> opener) throws IOException {
         while (true) {
             var slot = slots.computeIfAbsent(key, Slot::new);

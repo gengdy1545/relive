@@ -449,9 +449,13 @@ public final class ReliveClient implements AutoCloseable {
         metrics.queryLayoutAge.record(Math.max(0, laidOut - snapshot.headStarted));
         try (var sources = new Sources(snapshot, request, started)) {
             metrics.querySelect.record(System.nanoTime() - laidOut);
-            sources.load();
-            if (request.scans().stream().allMatch(Protocol.Scan::point)) points(request, sources, sink, includeTombstones);
-            else ranges(request, sources, sink);
+            if (request.scans().stream().allMatch(Protocol.Scan::point)) {
+                sources.loadGrowing();
+                points(request, sources, sink, includeTombstones);
+            } else {
+                sources.load();
+                ranges(request, sources, sink);
+            }
             sources.check();
         } finally {
             reader.entry().unhold(snapshot);
@@ -487,10 +491,8 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     private void points(Protocol.Read request, Sources sources, ReadSink sink, boolean includeTombstones) throws IOException {
-        long started = System.nanoTime();
         var answers = sources.points();
         long merging = System.nanoTime();
-        metrics.querySst.record(merging - started);
         sources.check();
         sink.begin(request.ts(), answers.size());
         long returned = 0;
@@ -512,8 +514,9 @@ public final class ReliveClient implements AutoCloseable {
     private final class Sources implements AutoCloseable {
         private final Protocol.Read request;
         private final long deadline;
-        /** Per scan: the segments, and the level-0 and level-1 SSTs in key order, that may hold its rows. */
-        private final List<List<Layout.Segment>> segments = new ArrayList<>();
+        /** Growing segments shared across scans, and per-scan sealed segments and SSTs in key order. */
+        private final List<Layout.Segment> growingSegments = new ArrayList<>();
+        private final List<List<Layout.Segment>> sealedSegments = new ArrayList<>();
         private final List<List<Layout.Run>> level0 = new ArrayList<>(), level1 = new ArrayList<>();
         private final Map<UUID, SegmentView> views = new ConcurrentHashMap<>();
         /** Per segment: the end of the prefix this query reads. */
@@ -526,7 +529,6 @@ public final class ReliveClient implements AutoCloseable {
             this.deadline = started + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(config.reads().queryMaxMillis());
             var files = snapshot.layout.files();
             long ts = request.ts();
-            var growing = new ArrayList<Layout.Segment>();
             int active = 0, ready = 0, keptReady = 0;
             long now = System.nanoTime();
             for (var segment : files.growing()) {
@@ -544,12 +546,11 @@ public final class ReliveClient implements AutoCloseable {
                     }
                     keptReady++;
                 }
-                growing.add(segment);
+                growingSegments.add(segment);
             }
             for (var scan : request.scans()) {
-                var candidates = new ArrayList<>(growing);
-                candidates.addAll(files.sealed(scan, ts));
-                segments.add(candidates);
+                var sealed = files.sealed(scan, ts);
+                sealedSegments.add(sealed);
                 level0.add(files.level0(scan, ts));
                 level1.add(files.level1(scan, ts));
                 metrics.scans.increment();
@@ -560,7 +561,7 @@ public final class ReliveClient implements AutoCloseable {
                 metrics.layoutFiles[ClientMetrics.LEVEL1].add(files.level1Files());
                 metrics.candidates[ClientMetrics.ACTIVE].add(active);
                 metrics.candidates[ClientMetrics.READY].add(keptReady);
-                metrics.candidates[ClientMetrics.SEALED].add(candidates.size() - growing.size());
+                metrics.candidates[ClientMetrics.SEALED].add(sealed.size());
                 metrics.candidates[ClientMetrics.LEVEL0].add(level0.get(level0.size() - 1).size());
                 metrics.candidates[ClientMetrics.LEVEL1].add(level1.get(level1.size() - 1).size());
             }
@@ -584,35 +585,64 @@ public final class ReliveClient implements AutoCloseable {
         void load() throws IOException {
             long started = System.nanoTime();
             var needed = new LinkedHashMap<UUID, Layout.Segment>();
-            for (var scanned : segments) for (var segment : scanned) needed.putIfAbsent(segment.id(), segment);
+            for (var segment : growingSegments) needed.putIfAbsent(segment.id(), segment);
+            for (var scanned : sealedSegments) for (var segment : scanned) needed.putIfAbsent(segment.id(), segment);
             var growing = new ArrayList<CompletableFuture<Void>>();
             var sealed = new ArrayList<CompletableFuture<Void>>();
-            for (var segment : needed.values()) {
-                var view = pinSegment(segment);
-                views.put(segment.id(), view);
-                if (segment.ready() || segment.active()) {
-                    metrics.accessed[segment.ready() ? ClientMetrics.READY : ClientMetrics.ACTIVE].increment();
-                    growing.add(view.refresh().thenAccept(bound -> bounds.put(segment.id(), bound)));
-                } else {
-                    metrics.accessed[ClientMetrics.SEALED].increment();
-                    bounds.put(segment.id(), segment.length());
-                    if (!view.loadedThrough(segment)) sealed.add(CompletableFuture.runAsync(() -> {
-                        try { view.loadThrough(segment); }
-                        catch (IOException failure) { throw new java.util.concurrent.CompletionException(failure); }
-                    }, IO));
-                }
-            }
-            IOException failure = null;
+            Throwable failure = null;
             try {
-                // Wait for every load, so no background read outlives this query's pins.
-                failure = join(growing, failure);
-                metrics.queryGrowing.record(System.nanoTime() - started);
-                failure = join(sealed, failure);
-                metrics.querySealed.record(System.nanoTime() - started);
+                for (var segment : needed.values()) {
+                    var view = pinSegment(segment);
+                    views.put(segment.id(), view);
+                    if (segment.ready() || segment.active()) {
+                        metrics.accessed[segment.ready() ? ClientMetrics.READY : ClientMetrics.ACTIVE].increment();
+                        growing.add(view.refresh().thenAccept(bound -> bounds.put(segment.id(), bound)));
+                    } else {
+                        metrics.accessed[ClientMetrics.SEALED].increment();
+                        bounds.put(segment.id(), segment.length());
+                        if (!view.loadedThrough(segment)) sealed.add(CompletableFuture.runAsync(() -> {
+                            try { view.loadThrough(segment); }
+                            catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
+                        }, IO));
+                    }
+                }
+            } catch (Throwable submitError) {
+                failure = submitError;
             } finally {
+                // Wait uninterruptibly for every submitted load so no background read outlives this query's pins.
+                failure = joinAll(growing, failure);
+                metrics.queryGrowing.record(System.nanoTime() - started);
+                failure = joinAll(sealed, failure);
+                metrics.querySealed.record(System.nanoTime() - started);
                 metrics.segmentNanos.add(System.nanoTime() - started);
             }
-            if (failure != null) throw failure;
+            rethrow(failure);
+            check();
+        }
+
+        /**
+         * Loads only growing (ACTIVE/READY) segments for point queries; sealed segments are loaded lazily in
+         * {@link #points()} only when no newer version already rules them out by {@code maxTs}.
+         */
+        void loadGrowing() throws IOException {
+            long started = System.nanoTime();
+            var growing = new ArrayList<CompletableFuture<Void>>(growingSegments.size());
+            Throwable failure = null;
+            try {
+                for (var segment : growingSegments) {
+                    var view = pinSegment(segment);
+                    views.put(segment.id(), view);
+                    metrics.accessed[segment.ready() ? ClientMetrics.READY : ClientMetrics.ACTIVE].increment();
+                    growing.add(view.refresh().thenAccept(bound -> bounds.put(segment.id(), bound)));
+                }
+            } catch (Throwable submitError) {
+                failure = submitError;
+            } finally {
+                failure = joinAll(growing, failure);
+                metrics.queryGrowing.record(System.nanoTime() - started);
+                metrics.segmentNanos.add(System.nanoTime() - started);
+            }
+            rethrow(failure);
             check();
         }
 
@@ -625,17 +655,142 @@ public final class ReliveClient implements AutoCloseable {
             return pin.get();
         }
 
-        private static IOException join(List<CompletableFuture<Void>> loads, IOException failure) {
+        private SegmentView pinSegmentIfPresent(Layout.Segment segment) {
+            var pin = cache.pinIfPresent(new CacheKey(storageId, segment.id()), SegmentView.class);
+            if (pin == null) return null;
+            synchronized (pins) { pins.add(pin); }
+            return pin.get();
+        }
+
+        /** Drains every future uninterruptibly so no background I/O outlives query pins, restoring any interrupt after. */
+        private static Throwable joinAll(List<CompletableFuture<Void>> loads, Throwable failure) {
+            boolean interrupted = false;
             for (var load : loads) {
-                try { Futures.join(load); }
-                catch (IOException error) { if (failure == null) failure = error; }
+                while (true) {
+                    try {
+                        load.get();
+                        break;
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                        if (failure == null) failure = new IOException("Interrupted while waiting for storage read", e);
+                    } catch (java.util.concurrent.ExecutionException e) {
+                        Throwable cause = e.getCause() == null ? e : e.getCause();
+                        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null)
+                            cause = cause.getCause();
+                        if (failure == null) failure = cause;
+                        break;
+                    } catch (Throwable e) {
+                        if (failure == null) failure = e;
+                        break;
+                    }
+                }
             }
+            if (interrupted) Thread.currentThread().interrupt();
             return failure;
         }
 
-        /** A batch defers only the final, disjoint L1 candidate. Preserve serial order across overlapping L0s. */
+        private static void rethrow(Throwable failure) throws IOException {
+            if (failure == null) return;
+            if (failure instanceof IOException io) throw io;
+            if (failure instanceof Error err) throw err;
+            if (failure instanceof RuntimeException rt) throw rt;
+            throw new IOException("Storage read failed", failure);
+        }
+
+        /**
+         * Point lookups probe growing segments first, then already-cached sealed segments (newest {@code maxTs} first),
+         * loading uncached sealed segments in parallel only when {@code best == null || best.ts() <= min(ts, seg.maxTs())}.
+         * Using strict {@code >} preserves duplicate-timestamp conflict detection across segments.
+         * A batch defers only the final, disjoint L1 candidate; serial order across overlapping L0s is preserved.
+         */
         List<SortedRun.Row> points() throws IOException {
             int count = request.scans().size();
+            long ts = request.ts();
+            var best = new SortedRun.Row[count];
+            for (int i = 0; i < count; i++) {
+                String key = request.scans().get(i).lower();
+                for (var segment : growingSegments) {
+                    var row = views.get(segment.id()).newest(key, ts, bounds.get(segment.id()));
+                    best[i] = merge(best[i], row);
+                }
+            }
+            // Pass 2: check already-cached sealed segments without issuing storage I/O.
+            var accessedSealed = new java.util.HashSet<UUID>();
+            @SuppressWarnings("unchecked")
+            List<Layout.Segment>[] coldPerScan = new List[count];
+            for (int i = 0; i < count; i++) {
+                var candidates = sealedSegments.get(i);
+                if (candidates.isEmpty()) continue;
+                var ordered = new ArrayList<>(candidates);
+                ordered.sort(Comparator.comparingLong((Layout.Segment s) -> Math.min(ts, s.maxTs())).reversed());
+                String key = request.scans().get(i).lower();
+                for (var seg : ordered) {
+                    if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
+                    var view = views.get(seg.id());
+                    if (view == null) {
+                        view = pinSegmentIfPresent(seg);
+                        if (view != null) views.put(seg.id(), view);
+                    }
+                    if (view != null && view.loadedThrough(seg)) {
+                        if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
+                        best[i] = merge(best[i], view.newest(key, ts, seg.length()));
+                    } else {
+                        if (coldPerScan[i] == null) coldPerScan[i] = new ArrayList<>();
+                        coldPerScan[i].add(seg);
+                    }
+                }
+            }
+            // Pass 3: load only remaining uncached sealed segments that still qualify after Pass 2, in parallel.
+            var toLoad = new LinkedHashMap<UUID, Layout.Segment>();
+            for (int i = 0; i < count; i++) {
+                if (coldPerScan[i] == null) continue;
+                for (var seg : coldPerScan[i]) {
+                    if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
+                    toLoad.putIfAbsent(seg.id(), seg);
+                }
+            }
+            if (toLoad.isEmpty()) {
+                metrics.querySealed.record(0);
+            } else {
+                check();
+                long sealedStart = System.nanoTime();
+                var loads = new ArrayList<CompletableFuture<Void>>(toLoad.size());
+                Throwable failure = null;
+                try {
+                    for (var seg : toLoad.values()) {
+                        var view = views.get(seg.id());
+                        if (view == null) {
+                            view = pinSegment(seg);
+                            views.put(seg.id(), view);
+                        }
+                        if (accessedSealed.add(seg.id())) metrics.accessed[ClientMetrics.SEALED].increment();
+                        var target = view;
+                        if (!target.loadedThrough(seg)) loads.add(CompletableFuture.runAsync(() -> {
+                            try { target.loadThrough(seg); }
+                            catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
+                        }, IO));
+                    }
+                } catch (Throwable submitError) {
+                    failure = submitError;
+                } finally {
+                    failure = joinAll(loads, failure);
+                    long sealedElapsed = System.nanoTime() - sealedStart;
+                    metrics.querySealed.record(sealedElapsed);
+                    metrics.segmentNanos.add(sealedElapsed);
+                }
+                rethrow(failure);
+                check();
+                for (int i = 0; i < count; i++) {
+                    if (coldPerScan[i] == null) continue;
+                    String key = request.scans().get(i).lower();
+                    for (var seg : coldPerScan[i]) {
+                        if (best[i] != null && best[i].ts() > Math.min(ts, seg.maxTs())) break;
+                        best[i] = merge(best[i], views.get(seg.id()).newest(key, ts, seg.length()));
+                    }
+                }
+            }
+            // Pass 4: probe L0/L1 SSTs (existing short-circuit & optional batched L1 resolution).
+            long sstStarted = System.nanoTime();
             var answers = new ArrayList<SortedRun.Row>(count);
             boolean batch = batchPoints && count > 1 && level0.stream().allMatch(List::isEmpty)
                     && level1.stream().filter(files -> !files.isEmpty()).limit(2).count() == 2;
@@ -643,7 +798,7 @@ public final class ReliveClient implements AutoCloseable {
             var pending = batch ? new SortedRun.Points[count] : null;
             for (int i = 0; i < count; i++) {
                 if (batch) PointIO.check(deadline);
-                answers.add(point(i, files, pending));
+                answers.add(pointSst(i, best[i], files, pending));
             }
             if (batch) {
                 SortedRun.resolve(files.values(), deadline);
@@ -654,6 +809,7 @@ public final class ReliveClient implements AutoCloseable {
                 }
                 PointIO.check(deadline);
             }
+            metrics.querySst.record(System.nanoTime() - sstStarted);
             return answers;
         }
 
@@ -664,15 +820,10 @@ public final class ReliveClient implements AutoCloseable {
             return newest;
         }
 
-        private SortedRun.Row point(int number, Map<SortedRun, SortedRun.Points> files, SortedRun.Points[] pending)
-                throws IOException {
+        private SortedRun.Row pointSst(int number, SortedRun.Row best, Map<SortedRun, SortedRun.Points> files,
+                                       SortedRun.Points[] pending) throws IOException {
             var scan = request.scans().get(number);
             long ts = request.ts();
-            SortedRun.Row best = null;
-            for (var segment : segments.get(number)) {
-                var row = views.get(segment.id()).newest(scan.lower(), ts, bounds.get(segment.id()));
-                best = merge(best, row);
-            }
             var candidates = new ArrayList<>(level0.get(number));
             candidates.addAll(level1.get(number));
             candidates.sort(Comparator.comparingLong((Layout.Run run) -> Math.min(ts, run.maxTs())).reversed());
@@ -708,7 +859,8 @@ public final class ReliveClient implements AutoCloseable {
             var scan = request.scans().get(number);
             long ts = request.ts();
             var rows = new ArrayList<SortedRun.Rows>();
-            for (var segment : segments.get(number)) rows.add(views.get(segment.id()).visible(scan, ts, bounds.get(segment.id())));
+            for (var segment : growingSegments) rows.add(views.get(segment.id()).visible(scan, ts, bounds.get(segment.id())));
+            for (var segment : sealedSegments.get(number)) rows.add(views.get(segment.id()).visible(scan, ts, bounds.get(segment.id())));
             var level0 = this.level0.get(number);
             var level1 = new ArrayList<>(this.level1.get(number));
             if (scan.descending()) java.util.Collections.reverse(level1);
