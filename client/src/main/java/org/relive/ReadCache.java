@@ -3,11 +3,16 @@ package org.relive;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -32,6 +37,29 @@ final class ReadCache {
     }
 
     interface Sized { long bytes(); }
+
+    /** A cached block that tracks speculative prefetch residency and its owning run for O(run) purge. */
+    interface SpeculativeBlock extends Sized {
+        Object runIdentity();
+        boolean speculative();
+        /**
+         * Atomically transitions speculative -> demanded; returns a non-null callback to run outside
+         * the blocks monitor only on the winning transition.
+         */
+        Runnable detachSpeculativeHit();
+        /**
+         * Atomically clears speculative residency without crediting a hit (evictions, purges, overwrites).
+         * Returns true only on the winning transition.
+         */
+        boolean dropSpeculative();
+    }
+
+    private static final class BlockLoad {
+        final CompletableFuture<Sized> future = new CompletableFuture<>();
+        boolean demanded;
+        Sized published;
+        BlockLoad(boolean demanded) { this.demanded = demanded; }
+    }
 
     @FunctionalInterface interface Opener<T> { T open() throws IOException; }
 
@@ -69,26 +97,36 @@ final class ReadCache {
         CompletableFuture<Resource> loading;
         int pins;
         long touched;
+        long accountedWeight;
 
         Slot(Object key) { this.key = key; }
     }
 
     private static final int MAX_OPEN = 4096, REMEMBERED_EVICTIONS = 65_536;
     private static final long TRIM_INTERVAL_NANOS = 50_000_000L;
+    static final long EVICTION_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static volatile ReadCache shared;
 
     private final ConcurrentHashMap<Object, Slot> slots = new ConcurrentHashMap<>();
     private final LinkedHashMap<Object, Object> blocks = new LinkedHashMap<>(256, 0.75f, true);
-    private final ConcurrentHashMap<Object, CompletableFuture<Sized>> loadingBlocks = new ConcurrentHashMap<>();
+    /** Under the blocks monitor: run cache key -> currently cached block keys belonging to that run. */
+    private final HashMap<Object, HashSet<Object>> runBlockKeys = new HashMap<>();
+    private final ConcurrentHashMap<Object, BlockLoad> loadingBlocks = new ConcurrentHashMap<>();
     /** Keys of recently evicted resources and their kind, to recognize rebuilds. */
     private final LinkedHashMap<Object, Kind> evicted = new LinkedHashMap<>(256, 0.75f, false);
     private final AtomicLong clock = new AtomicLong();
     // Starts one interval back, so the first release may trim; only differences of nanoTime readings are compared.
     private final AtomicLong lastTrim = new AtomicLong(System.nanoTime() - TRIM_INTERVAL_NANOS);
     private volatile long budget;
-    private long blockBytes;
+    private volatile long blockBytes;
     /** Resource bytes at the last trim; blocks yield to them. */
     private volatile long resourceBytes;
+    /** Incremental open/close resource weight so headroom gates never lag 50 ms behind bursts of SST opens. */
+    private final AtomicLong liveResourceBytes = new AtomicLong();
+    private volatile boolean hasBlockEviction;
+    private volatile long lastBlockEvictionNanos;
+    private final AtomicLong speculativeBlockBytes = new AtomicLong();
+    private final AtomicLong inFlightSpeculativeBytes = new AtomicLong();
     // Under this monitor: accounting of the last trim and of time over budget.
     private final long[] byKind = new long[Kind.values().length];
     private long pinnedBytes, openResources, trims, overSince = -1, overNanos, overMaximum, peakTotal;
@@ -134,9 +172,17 @@ final class ReadCache {
                 synchronized (slot) {
                     slot.loading = null;
                     slot.resource = opened;
+                    if (failure == null) {
+                        long weight = opened.weight();
+                        slot.accountedWeight = weight;
+                        liveResourceBytes.addAndGet(weight);
+                    }
                 }
-                if (failure == null) loading.complete(opened);
-                else loading.completeExceptionally(failure);
+                if (failure == null) {
+                    loading.complete(opened);
+                } else {
+                    loading.completeExceptionally(failure);
+                }
             }
             try {
                 return new Pin<>(slot, type.cast(Futures.join(loading)), reopened);
@@ -165,6 +211,11 @@ final class ReadCache {
             synchronized (slot) {
                 if (slot.resource == null) continue;
                 long weight = slot.resource.weight();
+                long delta = weight - slot.accountedWeight;
+                if (delta != 0) {
+                    slot.accountedWeight = weight;
+                    liveResourceBytes.addAndGet(delta);
+                }
                 total += weight;
                 kinds[slot.resource.kind().ordinal()] += weight;
                 open++;
@@ -186,10 +237,13 @@ final class ReadCache {
                     if (slot.pins != 0 || slot.resource == null) continue;
                     evicted = slot.resource;
                     weight = evicted.weight();
+                    long accounted = slot.accountedWeight;
                     total -= weight;
                     kinds[evicted.kind().ordinal()] -= weight;
                     open--;
                     slot.resource = null;
+                    slot.accountedWeight = 0;
+                    liveResourceBytes.addAndGet(-accounted);
                     slots.remove(slot.key, slot);
                 }
                 remember(slot.key, evicted.kind());
@@ -239,47 +293,292 @@ final class ReadCache {
     @SuppressWarnings("unchecked")
     <V extends Sized> V block(Object key) {
         V found;
-        synchronized (blocks) { found = (V) blocks.get(key); }
+        Runnable specHitCallback = null;
+        synchronized (blocks) {
+            found = (V) blocks.get(key);
+            if (found instanceof SpeculativeBlock sb && sb.speculative()) {
+                specHitCallback = sb.detachSpeculativeHit();
+                if (specHitCallback != null) speculativeBlockBytes.addAndGet(-sb.bytes());
+            }
+        }
         if (found != null) ProcessMetrics.blockHits.increment();
+        if (specHitCallback != null) {
+            ProcessMetrics.prefetchHits.increment();
+            specHitCallback.run();
+        }
         return found;
+    }
+
+    /** Non-touching membership probe: never mutates LRU order, blockHits, or speculative state. */
+    boolean containsBlock(Object key) {
+        synchronized (blocks) { return blocks.containsKey(key); }
     }
 
     /** Null when the caller now owns the block's load and must report it as loaded or failed, else the load under way. */
     CompletableFuture<Sized> claim(Object key) {
-        return loadingBlocks.putIfAbsent(key, new CompletableFuture<>());
+        var created = new BlockLoad(true);
+        var existing = loadingBlocks.putIfAbsent(key, created);
+        if (existing == null) return null;
+        Sized published;
+        synchronized (existing) {
+            existing.demanded = true;
+            published = existing.published;
+        }
+        if (published != null) promotePublished(published);
+        return existing.future;
+    }
+
+    /** Claims an uncached neighbor block speculatively without waiting or marking it foreground-demanded. */
+    boolean tryClaimSpeculative(Object key) {
+        return loadingBlocks.putIfAbsent(key, new BlockLoad(false)) == null;
+    }
+
+    /** If a speculatively claimed block entered the cache during the race window, satisfy any waiter and release claim. */
+    boolean releaseSpeculativeIfCached(Object key) {
+        Sized cached;
+        synchronized (blocks) {
+            if (!blocks.containsKey(key)) return false;
+            cached = (Sized) blocks.get(key);
+        }
+        var load = loadingBlocks.remove(key);
+        if (load != null) {
+            boolean demanded;
+            synchronized (load) {
+                load.published = cached;
+                demanded = load.demanded;
+            }
+            if (demanded) promotePublished(cached);
+            load.future.complete(cached);
+        }
+        return true;
+    }
+
+    /** Gate 1: reserves in-flight speculative bytes iff headroom, eviction-cooldown, and speculative cap allow. */
+    boolean tryReserveSpeculative(long bytes, long nowNanos) {
+        if (bytes <= 0) return false;
+        long cap = budget;
+        long reserve = cap >= (512L << 20) ? Math.max(256L << 20, cap / 4) : cap / 4;
+        long used = Math.max(0L, liveResourceBytes.get()) + blockBytes;
+        long free = cap - used;
+        if (free <= reserve) return false;
+        if (hasBlockEviction && nowNanos - lastBlockEvictionNanos < EVICTION_COOLDOWN_NANOS) return false;
+        long specCap = Math.min(256L << 20, (free - reserve) / 2);
+        if (specCap < bytes) return false;
+        while (true) {
+            long inflight = inFlightSpeculativeBytes.get();
+            if (speculativeBlockBytes.get() + inflight + bytes > specCap) return false;
+            if (inFlightSpeculativeBytes.compareAndSet(inflight, inflight + bytes)) return true;
+        }
+    }
+
+    void releaseSpeculative(long bytes) {
+        if (bytes > 0) inFlightSpeculativeBytes.addAndGet(-bytes);
+    }
+
+    long speculativeBlockBytes() { return speculativeBlockBytes.get(); }
+    long inFlightSpeculativeBytes() { return inFlightSpeculativeBytes.get(); }
+    long liveResourceBytes() { return liveResourceBytes.get(); }
+
+    boolean hasRecentBlockEviction(long nowNanos) {
+        return hasBlockEviction && nowNanos - lastBlockEvictionNanos < EVICTION_COOLDOWN_NANOS;
     }
 
     void loaded(Object key, Sized value) {
-        putBlock(key, value);
-        var claimed = loadingBlocks.remove(key);
-        if (claimed != null) claimed.complete(value);
+        var load = loadingBlocks.get(key);
+        Runnable preHit = detachIfAlreadyDemanded(load, value);
+        ProcessMetrics.blockLoads.increment();
+        ProcessMetrics.blockLoadedBytes.add(value.bytes());
+        synchronized (blocks) {
+            insertBlockLocked(key, value);
+            evictBlocks();
+        }
+        if (load != null) {
+            loadingBlocks.remove(key, load);
+            boolean lateDemanded;
+            synchronized (load) {
+                load.published = value;
+                lateDemanded = load.demanded;
+            }
+            if (preHit != null) {
+                ProcessMetrics.prefetchHits.increment();
+                preHit.run();
+            } else if (lateDemanded) {
+                promotePublished(value);
+            }
+            load.future.complete(value);
+        }
+    }
+
+    /** Batch-publishes multiple blocks from one range GET under a single blocks monitor acquisition. */
+    void loadedBatch(List<Object> keys, List<? extends Sized> values) {
+        int n = keys.size();
+        var loads = new BlockLoad[n];
+        var preHits = new Runnable[n];
+        long loadedBytes = 0;
+        for (int i = 0; i < n; i++) {
+            loads[i] = loadingBlocks.get(keys.get(i));
+            preHits[i] = detachIfAlreadyDemanded(loads[i], values.get(i));
+            loadedBytes += values.get(i).bytes();
+        }
+        ProcessMetrics.blockLoads.add(n);
+        ProcessMetrics.blockLoadedBytes.add(loadedBytes);
+        synchronized (blocks) {
+            for (int i = 0; i < n; i++) insertBlockLocked(keys.get(i), values.get(i));
+            evictBlocks();
+        }
+        for (int i = 0; i < n; i++) {
+            var load = loads[i];
+            if (load == null) continue;
+            var value = values.get(i);
+            loadingBlocks.remove(keys.get(i), load);
+            boolean lateDemanded;
+            synchronized (load) {
+                load.published = value;
+                lateDemanded = load.demanded;
+            }
+            if (preHits[i] != null) {
+                ProcessMetrics.prefetchHits.increment();
+                preHits[i].run();
+            } else if (lateDemanded) {
+                promotePublished(value);
+            }
+            load.future.complete(value);
+        }
+    }
+
+    private static Runnable detachIfAlreadyDemanded(BlockLoad load, Sized value) {
+        if (load == null || !(value instanceof SpeculativeBlock sb) || !sb.speculative()) return null;
+        boolean demanded;
+        synchronized (load) { demanded = load.demanded; }
+        return demanded ? sb.detachSpeculativeHit() : null;
+    }
+
+    private void promotePublished(Sized value) {
+        if (value instanceof SpeculativeBlock sb && sb.speculative()) {
+            Runnable callback = sb.detachSpeculativeHit();
+            if (callback != null) {
+                speculativeBlockBytes.addAndGet(-sb.bytes());
+                ProcessMetrics.prefetchHits.increment();
+                callback.run();
+            }
+        }
     }
 
     void failed(Object key, Throwable failure) {
         var claimed = loadingBlocks.remove(key);
-        if (claimed != null) claimed.completeExceptionally(failure);
+        if (claimed != null) claimed.future.completeExceptionally(failure);
     }
 
     void putBlock(Object key, Sized value) {
         ProcessMetrics.blockLoads.increment();
         ProcessMetrics.blockLoadedBytes.add(value.bytes());
         synchronized (blocks) {
-            if (blocks.put(key, value) instanceof Sized previous) blockBytes -= previous.bytes();
-            blockBytes += value.bytes();
+            insertBlockLocked(key, value);
             evictBlocks();
+        }
+    }
+
+    private void insertBlockLocked(Object key, Sized value) {
+        Object previous = blocks.put(key, value);
+        if (previous instanceof Sized prevSized) {
+            blockBytes -= prevSized.bytes();
+            boolean prevWasSpeculative = false;
+            if (prevSized instanceof SpeculativeBlock prevSpec) {
+                prevWasSpeculative = prevSpec.speculative() && prevSpec.dropSpeculative();
+                if (prevWasSpeculative) speculativeBlockBytes.addAndGet(-prevSpec.bytes());
+            }
+            if (!prevWasSpeculative && value instanceof SpeculativeBlock newSpec && newSpec.speculative()) {
+                // Never demote an already demanded block back to speculative, and never fabricate a RunHeat hit.
+                newSpec.dropSpeculative();
+            }
+        }
+        blockBytes += value.bytes();
+        if (value instanceof SpeculativeBlock sb) {
+            if (sb.speculative()) speculativeBlockBytes.addAndGet(sb.bytes());
+            Object runId = sb.runIdentity();
+            if (runId != null) runBlockKeys.computeIfAbsent(runId, ignored -> new HashSet<>()).add(key);
+        }
+    }
+
+    /**
+     * Purges cached blocks and idle SST resources belonging to runs retired by compaction/lower once no older
+     * layout snapshot remains held. Never increments eviction counters or trips the eviction cooldown gate.
+     */
+    void purgeRuns(Collection<?> runKeys) {
+        if (runKeys == null || runKeys.isEmpty()) return;
+        long blocksRemoved = 0;
+        synchronized (blocks) {
+            for (var runKey : runKeys) {
+                var keys = runBlockKeys.remove(runKey);
+                if (keys == null) continue;
+                for (var blockKey : keys) {
+                    Object removed = blocks.remove(blockKey);
+                    if (removed instanceof Sized sized) {
+                        blockBytes -= sized.bytes();
+                        blocksRemoved++;
+                        if (removed instanceof SpeculativeBlock sb && sb.speculative() && sb.dropSpeculative())
+                            speculativeBlockBytes.addAndGet(-sb.bytes());
+                    }
+                }
+            }
+        }
+        if (blocksRemoved > 0) ProcessMetrics.retiredBlocksPurged.add(blocksRemoved);
+        long runsClosed = 0;
+        for (var runKey : runKeys) {
+            var slot = slots.get(runKey);
+            if (slot == null) continue;
+            Resource closed = null;
+            synchronized (slot) {
+                if (slot.pins == 0 && slot.resource != null && slot.loading == null) {
+                    closed = slot.resource;
+                    long accounted = slot.accountedWeight;
+                    slot.resource = null;
+                    slot.accountedWeight = 0;
+                    liveResourceBytes.addAndGet(-accounted);
+                    slots.remove(slot.key, slot);
+                }
+            }
+            if (closed != null) {
+                runsClosed++;
+                try { closed.close(); } catch (IOException ignored) { /* retired run */ }
+            }
+        }
+        if (runsClosed > 0) {
+            resourceBytes = Math.max(0L, liveResourceBytes.get());
+            ProcessMetrics.retiredRunsPurged.add(runsClosed);
         }
     }
 
     /** Under the blocks monitor: blocks hold what resources leave of the budget, and at least 1/8 of it. */
     private void evictBlocks() {
-        long limit = Math.max(budget / 8, budget - resourceBytes);
-        var iterator = blocks.values().iterator();
+        long limit = Math.max(budget / 8, budget - Math.max(0L, liveResourceBytes.get()));
+        var iterator = blocks.entrySet().iterator();
+        boolean evictedAny = false;
         while (blockBytes > limit && iterator.hasNext()) {
-            long bytes = ((Sized) iterator.next()).bytes();
+            var entry = iterator.next();
+            Object key = entry.getKey();
+            Sized value = (Sized) entry.getValue();
+            long bytes = value.bytes();
             blockBytes -= bytes;
             iterator.remove();
+            evictedAny = true;
+            if (value instanceof SpeculativeBlock sb) {
+                Object runId = sb.runIdentity();
+                if (runId != null) {
+                    var set = runBlockKeys.get(runId);
+                    if (set != null && set.remove(key) && set.isEmpty()) runBlockKeys.remove(runId);
+                }
+                if (sb.speculative() && sb.dropSpeculative()) {
+                    speculativeBlockBytes.addAndGet(-bytes);
+                    ProcessMetrics.prefetchWastedEvictions.increment();
+                }
+            }
             ProcessMetrics.blockEvictions.increment();
             ProcessMetrics.blockEvictedBytes.add(bytes);
+        }
+        if (evictedAny) {
+            lastBlockEvictionNanos = System.nanoTime();
+            hasBlockEviction = true;
         }
     }
 

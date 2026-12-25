@@ -50,6 +50,7 @@ public final class ReliveClient implements AutoCloseable {
     private final boolean batchPoints = Boolean.getBoolean("relive.experimental.batchPoints");
     private final boolean openingPoints = Boolean.getBoolean("relive.experimental.openingPoints");
     private final boolean dropLevel1Bloom;
+    private final boolean adaptiveTilePrefetch;
     private final MetaStore metadata;
     private final Path directory;
     private final UUID storageId;
@@ -127,7 +128,8 @@ public final class ReliveClient implements AutoCloseable {
         out.put("fine", ProcessMetrics.fine());
         out.put("experimental", Map.of(
                 "drop_level1_bloom", Boolean.getBoolean("relive.experimental.dropLevel1Bloom"),
-                "directory_hints", Boolean.getBoolean("relive.experimental.directoryHints")));
+                "directory_hints", Boolean.getBoolean("relive.experimental.directoryHints"),
+                "adaptive_tile_prefetch", Boolean.getBoolean("relive.experimental.adaptiveTilePrefetch")));
         return out;
     }
 
@@ -228,16 +230,23 @@ public final class ReliveClient implements AutoCloseable {
     static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly)
             throws IOException {
         return openExisting(config, metadata, objects, readOnly, ReadCache.shared(config.readCacheBytes()),
-                Boolean.getBoolean("relive.experimental.dropLevel1Bloom"));
+                Boolean.getBoolean("relive.experimental.dropLevel1Bloom"),
+                Boolean.getBoolean("relive.experimental.adaptiveTilePrefetch"));
     }
 
     static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly,
                                      ReadCache cache, boolean dropLevel1Bloom) throws IOException {
+        return openExisting(config, metadata, objects, readOnly, cache, dropLevel1Bloom,
+                Boolean.getBoolean("relive.experimental.adaptiveTilePrefetch"));
+    }
+
+    static ReliveClient openExisting(ReliveClientConfig config, MetaStore metadata, ObjectStore objects, boolean readOnly,
+                                     ReadCache cache, boolean dropLevel1Bloom, boolean adaptiveTilePrefetch) throws IOException {
         try {
             var catalog = metadata.catalog(config.index()).orElseThrow(() ->
                     new IOException("Missing index catalog: " + config.index()));
             var client = new ReliveClient(config, metadata, verifyCatalog(config, catalog), catalog.storageId(),
-                    objects, readOnly, cache, dropLevel1Bloom);
+                    objects, readOnly, cache, dropLevel1Bloom, adaptiveTilePrefetch);
             if (!readOnly) client.primeWriters();
             return client;
         } catch (IOException | RuntimeException error) {
@@ -248,7 +257,7 @@ public final class ReliveClient implements AutoCloseable {
     }
 
     private ReliveClient(ReliveClientConfig config, MetaStore metadata, Path directory, UUID storageId, ObjectStore objects,
-                         boolean readOnly, ReadCache cache, boolean dropLevel1Bloom) {
+                         boolean readOnly, ReadCache cache, boolean dropLevel1Bloom, boolean adaptiveTilePrefetch) {
         this.config = config;
         this.metadata = metadata;
         this.directory = directory;
@@ -257,6 +266,7 @@ public final class ReliveClient implements AutoCloseable {
         this.objects = objects;
         this.readOnly = readOnly;
         this.dropLevel1Bloom = dropLevel1Bloom;
+        this.adaptiveTilePrefetch = adaptiveTilePrefetch;
         this.mount = mount(directory);
         // Readers on this host compare the suffix with their own to find writers that share their page cache.
         this.owner = "client-" + clientId + (mount == null ? "" : "@" + mount);
@@ -402,7 +412,7 @@ public final class ReliveClient implements AutoCloseable {
 
     private LayoutReader layouts(Shard shard) {
         return layouts.computeIfAbsent(shard, ignored -> new LayoutReader(metadata, shard, config.publicationAttempts(), IO,
-                metrics, new LayoutCache.Scope(layoutLocation, shard.index(), storageId, shard.id())));
+                metrics, new LayoutCache.Scope(layoutLocation, shard.index(), storageId, shard.id()), cache));
     }
 
     /** Reads a complete layout no older than the index limit, then samples every growing candidate after this call. */
@@ -433,11 +443,10 @@ public final class ReliveClient implements AutoCloseable {
         long started = System.nanoTime();
         metrics.queries.increment();
         var reader = layouts(shard);
-        var snapshot = reader.cachedSnapshot();
+        var snapshot = reader.cachedAndHoldSnapshot();
         long laidOut = System.nanoTime();
         metrics.queryLayout.record(laidOut - started);
         metrics.queryLayoutAge.record(Math.max(0, laidOut - snapshot.headStarted));
-        reader.entry().hold(snapshot);
         try (var sources = new Sources(snapshot, request, started)) {
             metrics.querySelect.record(System.nanoTime() - laidOut);
             sources.load();
@@ -770,7 +779,7 @@ public final class ReliveClient implements AutoCloseable {
         }
 
         private SortedRun open(Layout.Run ref, SortedRun.Opening opening) throws IOException {
-            var pin = cache.pin(new CacheKey(storageId, runKey(ref)), SortedRun.class, () -> openRun(ref, opening));
+            var pin = cache.pin(runCacheKey(storageId, ref.id(), ref.level()), SortedRun.class, () -> openRun(ref, opening));
             synchronized (pins) { pins.add(pin); }
             return ref.level() == 1 ? pin.get().forReader(objects) : pin.get();
         }
@@ -785,7 +794,9 @@ public final class ReliveClient implements AutoCloseable {
     private record CacheKey(UUID storage, Object file) {}
     private record RunKey(UUID file, int level) {}
 
-    private static Object runKey(Layout.Run ref) { return new RunKey(ref.id(), ref.level()); }
+    static Object runCacheKey(UUID storageId, UUID runId, int level) {
+        return new CacheKey(storageId, new RunKey(runId, level));
+    }
 
     /** A published SST is complete before its reference; a lookup or cached length on this host may still lag briefly. */
     private SortedRun openRun(Layout.Run ref, SortedRun.Opening opening) throws IOException {
@@ -805,7 +816,9 @@ public final class ReliveClient implements AutoCloseable {
             }
         }
         boolean retainBloom = !(dropLevel1Bloom && ref.level() == 1);
-        var run = new SortedRun(input, cache, new CacheKey(storageId, runKey(ref)), config.readAheadBytes(), opening, ref.tailBytes(), retainBloom);
+        boolean tilePrefetch = adaptiveTilePrefetch && ref.level() == 1;
+        var run = new SortedRun(input, cache, runCacheKey(storageId, ref.id(), ref.level()),
+                config.readAheadBytes(), opening, ref.tailBytes(), retainBloom, tilePrefetch);
         // Before publication through ReadCache. Even a tail overlapping data was read for the directory.
         input.opening = false;
         try {

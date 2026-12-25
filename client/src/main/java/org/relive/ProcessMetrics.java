@@ -60,6 +60,12 @@ final class ProcessMetrics {
             resourceEvictedBytes = new LongAdder(), blockEvictions = new LongAdder(), blockEvictedBytes = new LongAdder(),
             blockLoads = new LongAdder(), blockHits = new LongAdder(), blockLoadedBytes = new LongAdder();
 
+    // ---- Adaptive L1 tile prefetch & retired-run cache purge ----
+    static final LongAdder prefetchTiles = new LongAdder(), prefetchBlocks = new LongAdder(),
+            prefetchBytes = new LongAdder(), prefetchHits = new LongAdder(),
+            prefetchWastedEvictions = new LongAdder(), prefetchBreakerTrips = new LongAdder(),
+            retiredRunsPurged = new LongAdder(), retiredBlocksPurged = new LongAdder();
+
     // ---- Transient memory ----
     /** Bytes read from files and not yet decoded or dropped. */
     static final AtomicLong inFlightReadBytes = new AtomicLong();
@@ -115,6 +121,14 @@ final class ProcessMetrics {
         out.put("block_loads", blockLoads.sum());
         out.put("block_loaded_bytes", blockLoadedBytes.sum());
         out.put("block_hits", blockHits.sum());
+        out.put("prefetch_tiles", prefetchTiles.sum());
+        out.put("prefetch_blocks", prefetchBlocks.sum());
+        out.put("prefetch_bytes", prefetchBytes.sum());
+        out.put("prefetch_hits", prefetchHits.sum());
+        out.put("prefetch_wasted_evictions", prefetchWastedEvictions.sum());
+        out.put("prefetch_breaker_trips", prefetchBreakerTrips.sum());
+        out.put("retired_runs_purged", retiredRunsPurged.sum());
+        out.put("retired_blocks_purged", retiredBlocksPurged.sum());
         out.put("in_flight_read_bytes", inFlightReadBytes.get());
         out.put("peak_in_flight_read_bytes", peakInFlightReadBytes.get());
         out.put("native_io", NativeIo.available());

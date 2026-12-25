@@ -149,11 +149,11 @@ Clients share a byte-bounded cache of open files, decoded segment prefixes and S
 
 With opt-in `-Drelive.experimental.dropLevel1Bloom=true`, level-1 SST opens still read and CRC-verify the entire directory (including its Bloom filter length), then discard the in-memory Bloom word array and exclude its weight from `ReadCache`. Level-0 SSTs always retain their Bloom filters, and the on-disk SST format is unchanged. Point lookups on a Bloom-less disjoint L1 run skip the Bloom check and probe the single candidate block via the sparse block directory, which keeps L1 directories resident and expands block cache headroom at the cost of one block read per cold in-range absent key.
 
-An S3 directory can outlive the client that opened it. A second client reading
-the same bucket and prefix shares the directory and cached blocks. On a block
-miss it uses its own connection and sends the original ETag in `If-Match`.
-The borrowed reader checks the returned version and object length. A mismatch
-fails the read. Reusing the directory requires no additional HEAD or GET.
+With opt-in `-Drelive.experimental.adaptiveTilePrefetch=true`, point lookups on cold L1 SSTs with at least 512 blocks can widen single-block object reads into aligned tiles (Tier 1: 8 blocks / 144 KiB; Tier 2: 16 blocks / 288 KiB) when four self-gating checks hold: `ReadCache` headroom above the reserve with no block eviction in the last 30 seconds, sufficient per-SST discovery velocity and cold-miss ratio, at least two misses in the target 256-block zone, and a rolling 5-second speculative hit-utility check (`>= 20%`, else a 60-second per-SST cooldown). Tile expansion never crosses `openingTail` or blocks on concurrent loads, decodes the demanded block before speculative neighbors so neighbor corruption cannot fail a valid read, and marks speculative blocks for exact `ReadCache` accounting.
+
+When `LayoutCache` installs a newer generation that retires L0 or L1 runs, those run keys are queued until every older held layout snapshot finishes and unholds; `ReadCache` then purges their cached blocks and idle SST resources directly without incrementing eviction counters or tripping the prefetch eviction-cooldown gate.
+
+Clients in the same process with identical S3 endpoint, region, path-style mode and credentials share one reference-counted `S3Client` pool (`maxConnections=128`, TCP keep-alive, `expectContinueEnabled=false`). An S3 directory can outlive the client that opened it. A second client reading the same bucket and prefix shares the directory and cached blocks; when both clients share the same pooled `S3Client`, `forReader` reuses the opener's input directly, otherwise it opens a borrowed reader carrying the pinned ETag in `If-Match`. After the first read binds the ETag, every read verifies the returned ETag and object length from `Content-Range` without holding a monitor. A mismatch fails the read. Reusing the directory requires no additional HEAD or GET.
 
 For foreground SST input, `Stats.timings()` and `Stats.fineTimings()` expose three stages under
 each of the `level0_` and `level1_` prefixes.

@@ -36,11 +36,16 @@ final class LayoutReader {
     /** A reader of the shared layout of {@code scope}, refreshed on the entry's schedule. */
     LayoutReader(MetaStore metadata, Shard shard, int attempts, Executor executor, ClientMetrics metrics,
                  LayoutCache.Scope scope) {
+        this(metadata, shard, attempts, executor, metrics, scope, null);
+    }
+
+    LayoutReader(MetaStore metadata, Shard shard, int attempts, Executor executor, ClientMetrics metrics,
+                 LayoutCache.Scope scope, ReadCache cache) {
         this.metadata = metadata;
         this.shard = shard;
         this.attempts = attempts;
         this.metrics = metrics;
-        this.entry = LayoutCache.acquire(scope, shard, this, metadata, executor);
+        this.entry = LayoutCache.acquire(scope, shard, this, metadata, executor, cache);
         this.shared = true;
     }
 
@@ -49,6 +54,12 @@ final class LayoutReader {
     LayoutCache.Snapshot cachedSnapshot() throws IOException {
         long started = System.nanoTime();
         try { return entry.cached(started); }
+        finally { metrics.metadataNanos.add(System.nanoTime() - started); }
+    }
+
+    LayoutCache.Snapshot cachedAndHoldSnapshot() throws IOException {
+        long started = System.nanoTime();
+        try { return entry.cachedAndHold(started); }
         finally { metrics.metadataNanos.add(System.nanoTime() - started); }
     }
 

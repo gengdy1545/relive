@@ -19,6 +19,10 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.zip.CRC32C;
 
 import static java.nio.file.StandardOpenOption.*;
@@ -45,6 +49,7 @@ final class SortedRun implements ReadCache.Resource {
         @Override void close() throws IOException;
     }
     private static final int BLOCK_BYTES = 16 * 1024, BLOOM_BITS_PER_KEY = 32, BLOOM_PROBES = 11, TAIL_BYTES = 64 * 1024;
+    static final int DEFAULT_MIN_PREFETCH_BLOCKS = 512;
     private final Input input;
     private final ReadCache cache;
     private final Object identity;
@@ -58,6 +63,8 @@ final class SortedRun implements ReadCache.Resource {
     private final long count;
     private final long minimumTimestamp, maximumTimestamp;
     private final long weight;
+    /** Shared across forReader() views; non-null only for adaptive-prefetch-eligible L1 runs. */
+    private final RunHeat heat;
 
     /** Inclusive key bounds of every stored version, including tombstones. */
     record Bounds(String lower, String upper) {
@@ -74,6 +81,7 @@ final class SortedRun implements ReadCache.Resource {
      */
     private static final class Block {
         boolean point;
+        boolean pointLookup;
         byte[] openingTail;
         DecodedBlock current, previous;
         boolean descending;
@@ -88,8 +96,192 @@ final class SortedRun implements ReadCache.Resource {
 
         boolean backward(int block) { return last >= 0 && last != block ? last > block : descending; }
     }
-    private record DecodedBlock(int number, ByteBuffer rows, int[] slots) implements ReadCache.Sized {
+
+    private static final class DecodedBlock implements ReadCache.SpeculativeBlock {
+        private static final AtomicReferenceFieldUpdater<DecodedBlock, RunHeat> SPEC_HEAT =
+                AtomicReferenceFieldUpdater.newUpdater(DecodedBlock.class, RunHeat.class, "speculativeHeat");
+
+        private final int number;
+        private final ByteBuffer rows;
+        private final int[] slots;
+        private final Object runIdentity;
+        private volatile RunHeat speculativeHeat;
+
+        DecodedBlock(int number, ByteBuffer rows, int[] slots, Object runIdentity, RunHeat speculativeHeat) {
+            this.number = number;
+            this.rows = rows;
+            this.slots = slots;
+            this.runIdentity = runIdentity;
+            this.speculativeHeat = speculativeHeat;
+        }
+
+        int number() { return number; }
+        ByteBuffer rows() { return rows; }
+        int[] slots() { return slots; }
         @Override public long bytes() { return rows.capacity() + 4L * slots.length + 64; }
+        @Override public Object runIdentity() { return runIdentity; }
+        @Override public boolean speculative() { return speculativeHeat != null; }
+
+        @Override public Runnable detachSpeculativeHit() {
+            RunHeat owner = SPEC_HEAT.getAndSet(this, null);
+            if (owner == null) return null;
+            return () -> owner.onSpeculativeHit(System.nanoTime());
+        }
+
+        @Override public boolean dropSpeculative() {
+            return SPEC_HEAT.getAndSet(this, null) != null;
+        }
+    }
+
+    /**
+     * Per-L1-SST self-gating controller for adaptive aligned-tile point read-ahead. Shared across all
+     * {@link #forReader} views of one cached {@link SortedRun}.
+     */
+    static final class RunHeat {
+        static final int RING_SIZE = 24;
+        static final int TIER1_TILE = 8, TIER2_TILE = 16;
+        static final int MAX_BYTES_T1 = 144 * 1024, MAX_BYTES_T2 = 288 * 1024;
+        static final double MIN_VEL_T1 = 0.0125, MIN_ABS_RATE_T1 = 50.0, MIN_COLD_RATIO_T1 = 0.70;
+        static final double MIN_VEL_T2 = 0.005, MIN_ABS_RATE_T2 = 20.0;
+        static final long T2_MIN_SPEC_HITS = 16;
+        static final long BREAKER_MIN_LOADED = 256;
+        static final double BREAKER_MIN_UTIL = 0.20;
+        static final long BREAKER_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(5);
+        static final long BREAKER_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(60);
+        private static final long MIN_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+
+        private final int numBlocks;
+        private final long[] discoveryRing = new long[RING_SIZE];
+        private final int[] zoneMisses;
+        private int ringIndex;
+        private long totalDiscoveries;
+        private boolean hasSpecLoad;
+        private long firstSpecLoadNanos;
+        private long windowSpecLoaded;
+        private long windowSpecHits;
+        private boolean inCooldown;
+        private long cooldownUntilNanos;
+
+        // Lock-free 2-epoch (~537 ms per bucket) hit/miss counters for coldRatio.
+        private final LongAdder[] epochHits = {new LongAdder(), new LongAdder()};
+        private final LongAdder[] epochMisses = {new LongAdder(), new LongAdder()};
+        private final AtomicLongArray epochId = new AtomicLongArray(new long[]{Long.MIN_VALUE, Long.MIN_VALUE});
+
+        RunHeat(int numBlocks) {
+            this.numBlocks = numBlocks;
+            this.zoneMisses = new int[(numBlocks + 255) >>> 8];
+        }
+
+        private int bucket(long nowNanos) {
+            long epoch = nowNanos >> 29;
+            int idx = (int) (epoch & 1L);
+            if (epochId.get(idx) != epoch) {
+                synchronized (epochId) {
+                    if (epochId.get(idx) != epoch) {
+                        epochHits[idx].reset();
+                        epochMisses[idx].reset();
+                        epochId.set(idx, epoch);
+                    }
+                }
+            }
+            return idx;
+        }
+
+        void recordHit(long nowNanos) {
+            epochHits[bucket(nowNanos)].increment();
+        }
+
+        private void recordDiscoveryLocked(long nowNanos) {
+            discoveryRing[ringIndex] = nowNanos;
+            ringIndex = (ringIndex + 1) % RING_SIZE;
+            totalDiscoveries++;
+        }
+
+        private double coldRatio(long nowNanos) {
+            long curEpoch = nowNanos >> 29;
+            long hits = 0, misses = 0;
+            for (int i = 0; i < 2; i++) {
+                long e = epochId.get(i);
+                if (e == curEpoch || e == curEpoch - 1) {
+                    hits += epochHits[i].sum();
+                    misses += epochMisses[i].sum();
+                }
+            }
+            long total = hits + misses;
+            return total == 0 ? 1.0 : (double) misses / total;
+        }
+
+        synchronized int chooseTileSize(int block, long nowNanos) {
+            epochMisses[bucket(nowNanos)].increment();
+            recordDiscoveryLocked(nowNanos);
+            int zone = block >>> 8;
+            int zCount = zoneMisses[zone];
+            if (zCount < 2) zoneMisses[zone] = ++zCount;
+
+            // Gate 4: cooldown / rolling hit-utility circuit breaker (wrap-safe nanoTime arithmetic).
+            if (inCooldown) {
+                if (nowNanos - cooldownUntilNanos < 0) return 1;
+                inCooldown = false;
+                hasSpecLoad = false;
+                windowSpecLoaded = 0;
+                windowSpecHits = 0;
+            }
+            if (windowSpecLoaded >= BREAKER_MIN_LOADED && hasSpecLoad
+                    && nowNanos - firstSpecLoadNanos >= BREAKER_WINDOW_NANOS) {
+                if ((double) windowSpecHits / windowSpecLoaded < BREAKER_MIN_UTIL) {
+                    inCooldown = true;
+                    cooldownUntilNanos = nowNanos + BREAKER_COOLDOWN_NANOS;
+                    ProcessMetrics.prefetchBreakerTrips.increment();
+                    return 1;
+                }
+                // Roll/decay utility window on pass so later workload phase shifts remain responsive.
+                windowSpecLoaded >>>= 1;
+                windowSpecHits >>>= 1;
+                firstSpecLoadNanos = nowNanos;
+            }
+
+            // Gate 3: per-256-block zone spatial confirmation.
+            if (zCount < 2) return 1;
+
+            // Gate 2: live discovery velocity (unique misses + first-time speculative hits).
+            if (totalDiscoveries < RING_SIZE) return 1;
+            long oldest = discoveryRing[ringIndex]; // next slot to overwrite is the oldest of the last RING_SIZE
+            long dtNanos = Math.max(nowNanos - oldest, MIN_WINDOW_NANOS);
+            double absRate = ((RING_SIZE - 1) * 1e9) / dtNanos;
+            double vel = absRate / numBlocks;
+
+            // Tier 2 (K=16): escalate once speculative hits prove spatial reuse while burst remains warm.
+            if (windowSpecHits >= T2_MIN_SPEC_HITS && vel >= MIN_VEL_T2 && absRate >= MIN_ABS_RATE_T2) {
+                return TIER2_TILE;
+            }
+            // Tier 1 (K=8): initial entry requires full velocity + absRate + coldRatio >= 0.70;
+            // once active, stay in Tier 1 while discovery velocity remains warm so warming doesn't self-cancel.
+            if (windowSpecLoaded > 0 && vel >= MIN_VEL_T2 && absRate >= MIN_ABS_RATE_T2) {
+                return TIER1_TILE;
+            }
+            if (vel >= MIN_VEL_T1 && absRate >= MIN_ABS_RATE_T1 && coldRatio(nowNanos) >= MIN_COLD_RATIO_T1) {
+                return TIER1_TILE;
+            }
+            return 1;
+        }
+
+        synchronized void onSpeculativeLoaded(int count, long nowNanos) {
+            if (count <= 0) return;
+            if (!hasSpecLoad) {
+                hasSpecLoad = true;
+                firstSpecLoadNanos = nowNanos;
+            }
+            windowSpecLoaded += count;
+        }
+
+        synchronized void onSpeculativeHit(long nowNanos) {
+            windowSpecHits++;
+            recordDiscoveryLocked(nowNanos);
+        }
+
+        synchronized long speculativeLoaded() { return windowSpecLoaded; }
+        synchronized long speculativeHits() { return windowSpecHits; }
+        synchronized boolean inCooldown(long nowNanos) { return inCooldown && nowNanos - cooldownUntilNanos < 0; }
     }
     private record BlockKey(Object run, int number) {}
 
@@ -123,11 +315,12 @@ final class SortedRun implements ReadCache.Resource {
         minimumTimestamp = source.minimumTimestamp;
         maximumTimestamp = source.maximumTimestamp;
         weight = source.weight;
+        heat = source.heat;
     }
 
     /** Lower scans every assigned version and needs no key membership tests. */
     static SortedRun forMerge(Input input) throws IOException {
-        return new SortedRun(input, null, null, 0, null, 0, false);
+        return new SortedRun(input, null, null, 0, null, 0, false, false, DEFAULT_MIN_PREFETCH_BLOCKS);
     }
 
     /**
@@ -139,7 +332,7 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening) throws IOException {
-        this(input, cache, identity, readAheadBytes, opening, 0, true);
+        this(input, cache, identity, readAheadBytes, opening, 0, true, false, DEFAULT_MIN_PREFETCH_BLOCKS);
     }
 
     static boolean usableTail(int tail, long bytes) {
@@ -147,11 +340,22 @@ final class SortedRun implements ReadCache.Resource {
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint) throws IOException {
-        this(input, cache, identity, readAheadBytes, opening, hint, true);
+        this(input, cache, identity, readAheadBytes, opening, hint, true, false, DEFAULT_MIN_PREFETCH_BLOCKS);
     }
 
     SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint, boolean retainBloom)
             throws IOException {
+        this(input, cache, identity, readAheadBytes, opening, hint, retainBloom, false, DEFAULT_MIN_PREFETCH_BLOCKS);
+    }
+
+    SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint,
+              boolean retainBloom, boolean adaptiveTilePrefetch) throws IOException {
+        this(input, cache, identity, readAheadBytes, opening, hint, retainBloom, adaptiveTilePrefetch,
+                DEFAULT_MIN_PREFETCH_BLOCKS);
+    }
+
+    SortedRun(Input input, ReadCache cache, Object identity, int readAheadBytes, Opening opening, int hint,
+              boolean retainBloom, boolean adaptiveTilePrefetch, int minPrefetchBlocks) throws IOException {
         this.input = input;
         this.cache = cache;
         this.identity = identity;
@@ -221,6 +425,7 @@ final class SortedRun implements ReadCache.Resource {
             weight = footprint;
             bloom = retainBloom ? new long[words] : null;
             if (retainBloom) bytes.asLongBuffer().get(bloom);
+            heat = (cache != null && adaptiveTilePrefetch && blocks >= minPrefetchBlocks) ? new RunHeat(blocks) : null;
             if (opening != null && directory > tailStart) {
                 opening.owner = this;
                 opening.tail = end;
@@ -323,6 +528,19 @@ final class SortedRun implements ReadCache.Resource {
         return decode(cursor.current.rows(), cursor.current.slots(), slot);
     }
 
+    /** Package-private test hook for inspecting per-run adaptive prefetch state. */
+    RunHeat heat() { return heat; }
+
+    int blockCount() { return blockLengths.length; }
+
+    private long blockStart(int block) { return block == 0 ? 0 : blockOffsets[block]; }
+
+    private long blockEnd(int block) { return blockOffsets[block] + blockLengths[block] + 4L; }
+
+    private boolean coveredByOpeningTail(byte[] openingTail, int block) {
+        return openingTail != null && blockStart(block) >= size - openingTail.length;
+    }
+
     /**
      * A cached block, or one read together with the neighbours its cursor is expected to need next, as far as they
      * are neither cached nor being read by another cursor. Concurrent misses of one block share one read.
@@ -331,32 +549,155 @@ final class SortedRun implements ReadCache.Resource {
         if (cache == null) return readBlocks(block, block + 1, cursor.openingTail).get(0);
         var key = new BlockKey(identity, block);
         DecodedBlock cached = cache.block(key);
-        if (cached != null) return cached;
-        var running = cache.claim(key);
-        if (running != null) return (DecodedBlock) Futures.join(running);
-        cached = cache.block(key);
         if (cached != null) {
-            cache.loaded(key, cached);
+            if (cursor.pointLookup && heat != null) heat.recordHit(System.nanoTime());
             return cached;
         }
-        int span = cursor.span(block, readAheadBlocks);
-        boolean backward = cursor.backward(block);
+        var running = cache.claim(key);
+        if (running != null) return (DecodedBlock) Futures.join(running);
         int from = block, to = block + 1;
-        while (to - from < span) {
-            int neighbour = backward ? from - 1 : to;
-            if (neighbour < 0 || neighbour >= blockLengths.length) break;
-            var other = new BlockKey(identity, neighbour);
-            if (cache.block(other) != null || cache.claim(other) != null) break;
-            if (backward) from = neighbour;
-            else to = neighbour + 1;
-        }
+        long reservedSpecBytes = 0;
+        boolean adaptiveTile = false;
+        boolean claimsSettled = false;
+        long now = 0;
         try {
+            cached = cache.block(key);
+            if (cached != null) {
+                if (cursor.pointLookup && heat != null) heat.recordHit(System.nanoTime());
+                cache.loaded(key, cached);
+                claimsSettled = true;
+                return cached;
+            }
+            if (cursor.pointLookup && heat != null) {
+                if (!coveredByOpeningTail(cursor.openingTail, block)) {
+                    now = System.nanoTime();
+                    int tile = heat.chooseTileSize(block, now);
+                    if (tile > 1) {
+                        int maxBytes = tile >= RunHeat.TIER2_TILE ? RunHeat.MAX_BYTES_T2 : RunHeat.MAX_BYTES_T1;
+                        if (cache.tryReserveSpeculative(maxBytes, now)) {
+                            reservedSpecBytes = maxBytes;
+                            int tileStart = block & ~(tile - 1);
+                            int tileEnd = Math.min(blockLengths.length, tileStart + tile);
+                            // Expand left within aligned tile (non-blocking, bounded by maxBytes).
+                            while (from > tileStart) {
+                                int prev = from - 1;
+                                if (blockEnd(to - 1) - blockStart(prev) > maxBytes) break;
+                                if (coveredByOpeningTail(cursor.openingTail, prev)) break;
+                                var other = new BlockKey(identity, prev);
+                                if (cache.containsBlock(other) || !cache.tryClaimSpeculative(other)) break;
+                                if (cache.releaseSpeculativeIfCached(other)) break;
+                                from = prev;
+                            }
+                            // Expand right within aligned tile (non-blocking, bounded by maxBytes).
+                            while (to < tileEnd) {
+                                int next = to;
+                                if (blockEnd(next) - blockStart(from) > maxBytes) break;
+                                if (coveredByOpeningTail(cursor.openingTail, next)) break;
+                                var other = new BlockKey(identity, next);
+                                if (cache.containsBlock(other) || !cache.tryClaimSpeculative(other)) break;
+                                if (cache.releaseSpeculativeIfCached(other)) break;
+                                to = next + 1;
+                            }
+                            adaptiveTile = (to - from) > 1;
+                        }
+                    }
+                }
+            } else {
+                int span = cursor.span(block, readAheadBlocks);
+                boolean backward = cursor.backward(block);
+                while (to - from < span) {
+                    int neighbour = backward ? from - 1 : to;
+                    if (neighbour < 0 || neighbour >= blockLengths.length) break;
+                    if (coveredByOpeningTail(cursor.openingTail, block) != coveredByOpeningTail(cursor.openingTail, neighbour))
+                        break;
+                    var other = new BlockKey(identity, neighbour);
+                    if (cache.containsBlock(other) || cache.claim(other) != null) break;
+                    if (backward) from = neighbour;
+                    else to = neighbour + 1;
+                }
+            }
+            if (adaptiveTile) {
+                claimsSettled = true;
+                return loadAdaptiveTile(from, to, block, cursor.openingTail, now);
+            }
             var blocks = readBlocks(from, to, cursor.openingTail);
-            for (int b = from; b < to; b++) cache.loaded(new BlockKey(identity, b), blocks.get(b - from));
+            var keys = new ArrayList<Object>(to - from);
+            for (int b = from; b < to; b++) keys.add(new BlockKey(identity, b));
+            cache.loadedBatch(keys, blocks);
+            claimsSettled = true;
             return blocks.get(block - from);
         } catch (IOException | RuntimeException | Error failure) {
-            // Every claim is released, so no other cursor waits on a read that will not finish.
-            for (int b = from; b < to; b++) cache.failed(new BlockKey(identity, b), failure);
+            // Only fail unsettled claims so we never clobber another thread's subsequent claim.
+            if (!claimsSettled) {
+                for (int b = from; b < to; b++) cache.failed(new BlockKey(identity, b), failure);
+            }
+            throw failure;
+        } finally {
+            if (reservedSpecBytes > 0) cache.releaseSpeculative(reservedSpecBytes);
+        }
+    }
+
+    /**
+     * Fetches an aligned tile in one range read, decodes the demanded block first so corrupt speculative neighbors
+     * never fail a valid lookup, and batch-publishes all valid blocks under one cache lock. Owns settlement of every
+     * claimed block in {@code [from, to)} on both normal completion and error.
+     */
+    private DecodedBlock loadAdaptiveTile(int from, int to, int demanded, byte[] openingTail, long now) throws IOException {
+        int count = to - from;
+        int settledMask = 0; // count <= TIER2_TILE (16), fits comfortably in 32 bits
+        try {
+            long start = blockStart(from), end = blockEnd(to - 1);
+            byte[] bytes;
+            if (openingTail != null && start >= size - openingTail.length) {
+                bytes = openingTail;
+                start = size - openingTail.length;
+            } else {
+                bytes = read(Math.toIntExact(end - start), start).array();
+            }
+            if (from == 0 && !Arrays.equals(bytes, 0, 8, MAGIC, 0, 8)) throw new IOException("Invalid sorted file header");
+
+            // Decode demanded block first: any failure aborts and fails all unsettled claims below.
+            int demandedOff = (int) (blockOffsets[demanded] - start);
+            DecodedBlock demandedBlock = decodeBlock(demanded,
+                    Arrays.copyOfRange(bytes, demandedOff, demandedOff + blockLengths[demanded] + 4), null);
+
+            var keys = new ArrayList<Object>(count);
+            var decoded = new ArrayList<DecodedBlock>(count);
+            int specCount = 0;
+            long specBytes = 0;
+            for (int b = from; b < to; b++) {
+                var blockKey = new BlockKey(identity, b);
+                if (b == demanded) {
+                    keys.add(blockKey);
+                    decoded.add(demandedBlock);
+                    continue;
+                }
+                int off = (int) (blockOffsets[b] - start);
+                try {
+                    var spec = decodeBlock(b, Arrays.copyOfRange(bytes, off, off + blockLengths[b] + 4), heat);
+                    keys.add(blockKey);
+                    decoded.add(spec);
+                    specCount++;
+                    specBytes += spec.bytes();
+                } catch (IOException | RuntimeException corruptNeighbor) {
+                    // Isolate corrupt undemanded neighbor from the valid demanded lookup.
+                    cache.failed(blockKey, corruptNeighbor);
+                    settledMask |= 1 << (b - from);
+                }
+            }
+            cache.loadedBatch(keys, decoded);
+            settledMask = (1 << count) - 1;
+            if (specCount > 0) {
+                heat.onSpeculativeLoaded(specCount, now);
+                ProcessMetrics.prefetchTiles.increment();
+                ProcessMetrics.prefetchBlocks.add(specCount);
+                ProcessMetrics.prefetchBytes.add(specBytes);
+            }
+            return demandedBlock;
+        } catch (IOException | RuntimeException | Error failure) {
+            for (int i = 0; i < count; i++) {
+                if ((settledMask & (1 << i)) == 0) cache.failed(new BlockKey(identity, from + i), failure);
+            }
             throw failure;
         }
     }
@@ -375,12 +716,12 @@ final class SortedRun implements ReadCache.Resource {
         var blocks = new ArrayList<DecodedBlock>(to - from);
         for (int b = from; b < to; b++) {
             int offset = (int) (blockOffsets[b] - start);
-            blocks.add(decodeBlock(b, Arrays.copyOfRange(bytes, offset, offset + blockLengths[b] + 4)));
+            blocks.add(decodeBlock(b, Arrays.copyOfRange(bytes, offset, offset + blockLengths[b] + 4), null));
         }
         return blocks;
     }
 
-    private DecodedBlock decodeBlock(int block, byte[] data) throws IOException {
+    private DecodedBlock decodeBlock(int block, byte[] data, RunHeat speculativeHeat) throws IOException {
         int length = blockLengths[block];
         ByteBuffer bytes = ByteBuffer.wrap(data);
         if (crc(data, 0, length) != bytes.getInt(length)) throw new IOException("Sorted block checksum failed");
@@ -396,7 +737,7 @@ final class SortedRun implements ReadCache.Resource {
         Row first = decode(bytes, slots, 0);
         if (!first.key().equals(firstKeys[block]) || first.ts() != firstTimestamps[block])
             throw new IOException("Sorted block does not match its directory");
-        return new DecodedBlock(block, bytes, slots);
+        return new DecodedBlock(block, bytes, slots, identity, speculativeHeat);
     }
 
     private static Row decode(ByteBuffer rows, int[] slots, int slot) throws IOException {
@@ -734,6 +1075,7 @@ final class SortedRun implements ReadCache.Resource {
         if (scan.point()) {
             var cursor = new Block();
             cursor.point = opening != null;
+            cursor.pointLookup = true;
             if (opening != null && opening.owner == this) cursor.openingTail = opening.tail;
             long ordinal = seek(cursor, scan.lower(), cursor.point ? Math.min(ts, maximumTimestamp) : ts, false);
             return new Rows() {

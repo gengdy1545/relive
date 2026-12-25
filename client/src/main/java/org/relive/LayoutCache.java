@@ -3,7 +3,10 @@ package org.relive;
 import org.relive.MetaStore.Shard;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -137,9 +140,13 @@ final class LayoutCache {
      * through, and releases that token when it closes; clients may share one store.
      */
     static Entry acquire(Scope scope, Shard shard, Object user, MetaStore metadata, Executor executor) {
+        return acquire(scope, shard, user, metadata, executor, null);
+    }
+
+    static Entry acquire(Scope scope, Shard shard, Object user, MetaStore metadata, Executor executor, ReadCache cache) {
         while (true) {
             var entry = ENTRIES.computeIfAbsent(scope, key -> new Entry(key, shard, executor));
-            if (entry.register(user, metadata)) return entry;
+            if (entry.register(user, metadata, cache)) return entry;
             ENTRIES.remove(scope, entry);
         }
     }
@@ -147,7 +154,7 @@ final class LayoutCache {
     /** An entry private to one maintenance reader: it is not found by clients. */
     static Entry unshared(Shard shard, Object user, MetaStore metadata, Executor executor) {
         var entry = new Entry(new Scope(null, shard.index(), null, shard.id()), shard, executor);
-        entry.register(user, metadata);
+        entry.register(user, metadata, null);
         return entry;
     }
 
@@ -165,8 +172,14 @@ final class LayoutCache {
         private final Executor executor;
         /** Each registered user's metadata store. */
         private final Map<Object, MetaStore> stores = new ConcurrentHashMap<>();
+        /** Each registered user's read cache, notified when retired SSTs drain from all held layouts. */
+        private final Map<Object, ReadCache> caches = new ConcurrentHashMap<>();
         /** Snapshots that running queries still hold; the current one included. */
         private final Set<Snapshot> held = ConcurrentHashMap.newKeySet();
+        private record Retired(long generation, Set<Object> cacheKeys) {}
+        private final ArrayDeque<Retired> retiredRuns = new ArrayDeque<>();
+        private volatile boolean hasRetired;
+        private static final int MAX_RETIRED_BATCHES = 256;
         private volatile Snapshot current;
         /** When a read last asked for this entry's layout, for the budget's eviction order. */
         private volatile long lastUsed = System.nanoTime();
@@ -187,9 +200,10 @@ final class LayoutCache {
             this.executor = executor;
         }
 
-        private synchronized boolean register(Object user, MetaStore metadata) {
+        private synchronized boolean register(Object user, MetaStore metadata, ReadCache cache) {
             if (closed) return false;
             stores.put(user, metadata);
+            if (cache != null) caches.put(user, cache);
             if (scope.metadata() != null && periodic == null) schedule();
             return true;
         }
@@ -197,6 +211,7 @@ final class LayoutCache {
         /** A user closes; the entry stops refreshing once no user is left. */
         synchronized void release(Object user) {
             stores.remove(user);
+            caches.remove(user);
             if (!stores.isEmpty()) return;
             closed = true;
             if (periodic != null) periodic.cancel(false);
@@ -238,6 +253,17 @@ final class LayoutCache {
             return refreshed;
         }
 
+        /** Returns a held layout snapshot no older than the index-wide limit; caller must pair with {@link #unhold}. */
+        Snapshot cachedAndHold(long now) throws IOException {
+            while (true) {
+                var snapshot = cached(now);
+                hold(snapshot);
+                var latest = current;
+                if (latest != null && latest.generation() == snapshot.generation()) return snapshot;
+                // Current advanced (or was dropped) before hold() registered this snapshot; retry cleanly.
+                unhold(snapshot);
+            }
+        }
         /** Requests one background read without joining or queueing behind an existing refresh. */
         private void renew() {
             CompletableFuture<Snapshot> future;
@@ -414,40 +440,117 @@ final class LayoutCache {
          * Installs a complete layout established by a head read, or by a conditional append, that began at
          * {@code headStarted}; an older layout leaves the entry unchanged. Returns the entry's layout afterwards.
          */
-        synchronized Snapshot install(Layout layout, long headStarted) {
+        Snapshot install(Layout layout, long headStarted) {
             return install(layout, headStarted, true);
         }
 
-        private synchronized Snapshot install(Layout layout, long headStarted, boolean incremental) {
-            var installed = current;
-            if (installed != null) {
-                if (layout.generation() < installed.generation()) {
-                    counters.staleDiscarded.increment();
-                    // This authoritative observation covers all events before headStarted. The installed layout
-                    // contains that complete prefix and more, so the observation also bounds its age.
-                    return installed.headStarted >= headStarted ? installed
-                            : (current = new Snapshot(installed.layout, headStarted, installed.absent));
+        private Snapshot install(Layout layout, long headStarted, boolean incremental) {
+            Snapshot result;
+            synchronized (this) {
+                var installed = current;
+                if (installed != null) {
+                    if (layout.generation() < installed.generation()) {
+                        counters.staleDiscarded.increment();
+                        // This authoritative observation covers all events before headStarted. The installed layout
+                        // contains that complete prefix and more, so the observation also bounds its age.
+                        return installed.headStarted >= headStarted ? installed
+                                : (current = new Snapshot(installed.layout, headStarted, installed.absent));
+                    }
+                    if (layout.generation() == installed.generation() && installed.headStarted >= headStarted) return installed;
+                    // Same generation: keep the layout, its file index and its absence evidence; only renew its time.
+                    if (layout.generation() == installed.generation())
+                        return current = new Snapshot(installed.layout, headStarted, installed.absent);
                 }
-                if (layout.generation() == installed.generation() && installed.headStarted >= headStarted) return installed;
-                // Same generation: keep the layout, its file index and its absence evidence; only renew its time.
-                if (layout.generation() == installed.generation())
-                    return current = new Snapshot(installed.layout, headStarted, installed.absent);
+                var absent = new java.util.HashMap<UUID, Long>();
+                if (installed != null) {
+                    for (var segment : layout.segments()) {
+                        var known = installed.absent.get(segment.id());
+                        if (known != null) absent.put(segment.id(), known);
+                        else if (incremental && installed.layout.segment(segment.id()) == null)
+                            absent.put(segment.id(), installed.headStarted);
+                    }
+                    if (scope.storage() != null) {
+                        var newlyRetired = removedRunKeys(scope.storage(), installed.layout, layout);
+                        if (newlyRetired != null && !newlyRetired.isEmpty()) {
+                            // Enqueue under Entry monitor so retiredRuns stays strictly ordered by generation.
+                            synchronized (retiredRuns) {
+                                while (retiredRuns.size() >= MAX_RETIRED_BATCHES) retiredRuns.pollFirst();
+                                retiredRuns.addLast(new Retired(layout.generation(), newlyRetired));
+                                hasRetired = true;
+                            }
+                        }
+                    }
+                }
+                if (scope.metadata() != null && !closed) {
+                    long estimate = estimate(layout);
+                    INSTALLED.addAndGet(estimate - counted);
+                    counted = estimate;
+                }
+                result = current = new Snapshot(layout, headStarted, absent);
             }
-            var absent = new java.util.HashMap<UUID, Long>();
-            if (installed != null) {
-                for (var segment : layout.segments()) {
-                    var known = installed.absent.get(segment.id());
-                    if (known != null) absent.put(segment.id(), known);
-                    else if (incremental && installed.layout.segment(segment.id()) == null)
-                        absent.put(segment.id(), installed.headStarted);
+            if (hasRetired) drainRetired();
+            return result;
+        }
+
+        private static boolean isPrefixById(List<Layout.Run> before, List<Layout.Run> after) {
+            if (before == after) return true;
+            int n = before.size();
+            if (n > after.size()) return false;
+            for (int i = 0; i < n; i++) {
+                if (!before.get(i).id().equals(after.get(i).id())) return false;
+            }
+            return true;
+        }
+
+        private static Set<Object> removedRunKeys(UUID storageId, Layout before, Layout after) {
+            Set<Object> removed = null;
+            // Zero-allocation fast path for Ready/Rotate/Seal/Flush where L0/L1 lists are unchanged or append-only.
+            if (!before.level0().isEmpty() && !isPrefixById(before.level0(), after.level0())) {
+                var live0 = new HashSet<UUID>(after.level0().size() * 2 + 1);
+                for (var run : after.level0()) live0.add(run.id());
+                for (var run : before.level0()) {
+                    if (!live0.contains(run.id())) {
+                        if (removed == null) removed = new HashSet<>();
+                        removed.add(ReliveClient.runCacheKey(storageId, run.id(), 0));
+                    }
                 }
             }
-            if (scope.metadata() != null && !closed) {
-                long estimate = estimate(layout);
-                INSTALLED.addAndGet(estimate - counted);
-                counted = estimate;
+            if (!before.level1().isEmpty() && !isPrefixById(before.level1(), after.level1())) {
+                var live1 = new HashSet<UUID>(after.level1().size() * 2 + 1);
+                for (var run : after.level1()) live1.add(run.id());
+                for (var run : before.level1()) {
+                    if (!live1.contains(run.id())) {
+                        if (removed == null) removed = new HashSet<>();
+                        removed.add(ReliveClient.runCacheKey(storageId, run.id(), 1));
+                    }
+                }
             }
-            return current = new Snapshot(layout, headStarted, absent);
+            return removed;
+        }
+
+        private void drainRetired() {
+            if (!hasRetired) return;
+            var latest = current;
+            if (latest == null) return;
+            long minHeld = latest.generation();
+            for (var snap : held) minHeld = Math.min(minHeld, snap.generation());
+            Set<Object> toPurge = null;
+            synchronized (retiredRuns) {
+                while (!retiredRuns.isEmpty() && retiredRuns.peekFirst().generation() <= minHeld) {
+                    var batch = retiredRuns.pollFirst();
+                    if (toPurge == null) toPurge = new HashSet<>(batch.cacheKeys());
+                    else toPurge.addAll(batch.cacheKeys());
+                }
+                hasRetired = !retiredRuns.isEmpty();
+            }
+            if (toPurge == null || toPurge.isEmpty()) return;
+            var targets = new IdentityHashMap<ReadCache, Boolean>();
+            for (var cache : caches.values()) targets.put(cache, Boolean.TRUE);
+            if (targets.isEmpty() && scope.metadata() != null) {
+                var shared = ReadCache.shared();
+                if (shared != null) targets.put(shared, Boolean.TRUE);
+            }
+            for (var cache : targets.keySet()) cache.purgeRuns(toPurge);
         }
 
         /** A layout this process built by appending its event at {@code layout.generation()}. */
@@ -474,12 +577,18 @@ final class LayoutCache {
 
         /** Marks a snapshot as used by a running query until {@link #unhold}. */
         void hold(Snapshot snapshot) {
-            snapshot.readers.incrementAndGet();
-            held.add(snapshot);
+            synchronized (snapshot) {
+                if (snapshot.readers.incrementAndGet() == 1) held.add(snapshot);
+            }
         }
 
         void unhold(Snapshot snapshot) {
-            if (snapshot.readers.decrementAndGet() == 0) held.remove(snapshot);
+            boolean removed;
+            synchronized (snapshot) {
+                removed = snapshot.readers.decrementAndGet() == 0;
+                if (removed) held.remove(snapshot);
+            }
+            if (removed && hasRetired) drainRetired();
         }
 
         Map<String, Object> stats() {
